@@ -269,7 +269,9 @@ function cards(p) {
   return `<div class="member-grid">${Object.entries(roles).map(([role,label]) => {
     const a = member(p.assignments[role]);
     const followUp = role === 'reporter' ? reportCard(p) : '';
-    return `<article class="member-card"><div class="row">${appIcon(a.id)}<div class="grow"><div class="member-name" title="${esc(a.name)}">${esc(a.name)}</div><div class="member-role">${label}</div></div></div><div class="app-caption">工作应用：${esc(apps[a.app].name)}</div>${roleStatus(p,role)}<div class="native-binding">${nativeInfo(p,a)}${btn('bind-native','绑定原生会话','link','ghost',`data-agent="${a.id}"`)}</div>${followUp}<div class="member-footer">${presence(a)}${btn('connect','接入','link','ghost',`data-agent="${a.id}"`)}</div></article>`;
+    const parallel = role === 'executor' && !p.demo && !p.closed && ['codex','dsh'].includes(a.app)
+      ? btn('parallel-configure', p.parallel_execution?.enabled ? `并行执行 · ${p.parallel_execution.limit} 个会话` : '设置并行执行', 'layers', 'ghost') : '';
+    return `<article class="member-card"><div class="row">${appIcon(a.id)}<div class="grow"><div class="member-name" title="${esc(a.name)}">${esc(a.name)}</div><div class="member-role">${label}</div></div></div><div class="app-caption">工作应用：${esc(apps[a.app].name)}</div>${roleStatus(p,role)}<div class="native-binding">${nativeInfo(p,a)}${btn('bind-native','绑定原生会话','link','ghost',`data-agent="${a.id}"`)}${parallel}</div>${followUp}<div class="member-footer">${presence(a)}${btn('connect','接入','link','ghost',`data-agent="${a.id}"`)}</div></article>`;
   }).join('')}</div>`;
 }
 // The follow-up report lives on the reporter's card, because that is the member
@@ -299,9 +301,25 @@ function progress(p) {
   let stage = p.summary ? 3 : p.tasks.length && p.tasks.every(t => t.status === 'done') ? 3 : p.tasks.length && p.tasks.every(t => ['review','done'].includes(t.status)) ? 2 : p.tasks.some(t => t.dispatched) ? 1 : 0;
   return `<div class="progress" aria-label="任务阶段">${['方案与分工','开发执行','结果核验','汇总交付'].map((label,i) => `${i ? '<span class="line"></span>' : ''}<span class="step ${i < stage ? 'complete' : i === stage ? 'current' : ''}"><span class="step-icon">${i < stage ? icon('check') : ''}</span>${label}</span>`).join('')}</div>`;
 }
+const parallelStatuses = {
+  waiting:'等待安排', planning:'主会话安排中', ready:'等待并发名额', creating:'创建会话中',
+  queued:'等待接收', running:'原生会话执行中', review:'待核验', blocked:'受阻',
+  rate_limited:'限流等待', uncertain:'需核对原生回执', integrated:'已合入', closed:'已结束',
+};
+
+function parallelWorkers(p) {
+  return (state.runtime?.parallel_tasks || []).filter(w => w.project === p.id);
+}
+
+function parallelLabel(worker, task) {
+  if (worker.status === 'review' && task.status === 'done') return '待合入';
+  return parallelStatuses[worker.status] || worker.status;
+}
+
 function tasks(p) {
   const visible=p.tasks.filter(t=>!t.archived);
-  return `<div class="task-table"><table><thead><tr><th>工作板块</th><th>负责人</th><th>状态</th><th>管理</th></tr></thead><tbody>${visible.map((t,i) => `<tr><td><div class="task-title">${icon(i % 2 ? 'screen' : 'layers')}<button data-action="task-detail" data-task="${t.id}">${esc(t.title)}</button></div></td><td class="owner-cell">${esc(name(t.owner))}</td><td>${badge(...statuses[t.status], t.status === 'blocked' ? 'clock' : t.status === 'done' ? 'check' : '')}</td><td>${btn('record-archive','回收','close','ghost',`data-kind="task" data-item="${t.id}"`)}</td></tr>`).join('')}</tbody></table>${!visible.length ? '<div class="table-empty">暂无可见工作板块，可从回收区恢复。</div>' : ''}</div><div class="table-actions">${p.closed ? '' : btn('new-task','添加板块','plus','ghost')}<span class="hint">执行结果提交后，由监督者核验</span>${p.closed ? badge('任务已结束，不再派发') : !p.demo ? btn('dispatch','派发任务','play','',p.paused || !visible.some(t => !t.dispatched) ? 'disabled' : '') : badge('演示数据，不派发到应用')}${btn('record-bin','记录回收区','layers','ghost')}</div>`;
+  const workers = new Map(parallelWorkers(p).map(w => [w.task,w]));
+  return `<div class="task-table"><table><thead><tr><th>工作板块</th><th>负责人</th><th>状态</th><th>管理</th></tr></thead><tbody>${visible.map((t,i) => `<tr><td><div class="task-title">${icon(i % 2 ? 'screen' : 'layers')}<button data-action="task-detail" data-task="${t.id}">${esc(t.title)}</button></div></td><td class="owner-cell">${esc(name(t.owner))}</td><td>${badge(...statuses[t.status], t.status === 'blocked' ? 'clock' : t.status === 'done' ? 'check' : '')}${workers.has(t.id) ? ` <span class="small muted">${esc(parallelLabel(workers.get(t.id),t))}</span>` : ''}</td><td>${btn('record-archive','回收','close','ghost',`data-kind="task" data-item="${t.id}"`)}</td></tr>`).join('')}</tbody></table>${!visible.length ? '<div class="table-empty">暂无可见工作板块，可从回收区恢复。</div>' : ''}</div><div class="table-actions">${p.closed ? '' : btn('new-task','添加板块','plus','ghost')}<span class="hint">执行结果提交后，由监督者核验</span>${p.closed ? badge('任务已结束，不再派发') : !p.demo ? btn('dispatch','派发任务','play','',p.paused || !visible.some(t => !t.dispatched) ? 'disabled' : '') : badge('演示数据，不派发到应用')}${workers.size && !p.closed ? btn('parallel-integrate','并行成果合入','layers','ghost',p.paused ? 'disabled' : '') : ''}${btn('record-bin','记录回收区','layers','ghost')}</div>`;
 }
 // Unread mentions of the user. The server counts them per issue (and per project
 // chat as "project"); the panel draws a red dot and clears a mention only when
@@ -607,7 +625,63 @@ function newTask(t = null) {
 }
 function taskDetail(taskId) {
   const t = current().tasks.find(t => t.id === taskId);
-  openModal(t.title,`<div class="task-detail"><div class="row between"><span class="row small">${appIcon(t.owner,true)}${esc(name(t.owner))}</span>${badge(...statuses[t.status])}</div><h3>验收条件</h3><p>${esc(t.acceptance)}</p><h3>成员汇报与检查结果</h3><p>${esc(t.evidence || '尚未提交。任务派发后，负责应用需要领取并汇报。')}</p><h3>核验依据</h3><p>${esc(t.review || '尚未核验')}</p>${t.review_history?.length ? `<details><summary>此前审核意见（仅供参考）</summary>${t.review_history.map(r=>`<p><strong>${esc(name(r.actor))}</strong> · ${esc(datetime(r.created))}</p><p>${esc(r.evidence)}</p>`).join('')}</details>` : ''}${t.status === 'review' ? `<div class="row wrap">${btn('accept-task','核验通过','check','primary',`data-task="${t.id}"`)}${btn('reject-task','交回返修','edit','',`data-task="${t.id}"`)}</div>` : !t.dispatched ? btn('edit-task','编辑板块','edit','',`data-task="${t.id}"`) : ''}</div>`);
+  openModal(t.title,`<div class="task-detail"><div class="row between"><span class="row small">${appIcon(t.owner,true)}${esc(name(t.owner))}</span>${badge(...statuses[t.status])}</div><h3>验收条件</h3><p>${esc(t.acceptance)}</p>${parallelTaskDetail(t)}<h3>成员汇报与检查结果</h3><p>${esc(t.evidence || '尚未提交。任务派发后，负责应用需要领取并汇报。')}</p><h3>核验依据</h3><p>${esc(t.review || '尚未核验')}</p>${t.review_history?.length ? `<details><summary>此前审核意见（仅供参考）</summary>${t.review_history.map(r=>`<p><strong>${esc(name(r.actor))}</strong> · ${esc(datetime(r.created))}</p><p>${esc(r.evidence)}</p>`).join('')}</details>` : ''}${t.status === 'review' ? `<div class="row wrap">${btn('accept-task','核验通过','check','primary',`data-task="${t.id}"`)}${btn('reject-task','交回返修','edit','',`data-task="${t.id}"`)}</div>` : !t.dispatched ? btn('edit-task','编辑板块','edit','',`data-task="${t.id}"`) : ''}</div>`);
+}
+function parallelTaskDetail(task) {
+  const p = current();
+  const worker = parallelWorkers(p).find(w => w.task === task.id);
+  if (!worker) return '';
+  const activity = (state.runtime?.activity || []).filter(e => worker.session && e.session === worker.session && e.agent === worker.agent);
+  const retry = !p.closed && !p.paused && task.status === 'queued' && ['blocked','uncertain'].includes(worker.status)
+    && (worker.status !== 'uncertain' || worker.session);
+  return `<h3>原生工作会话 · ${esc(parallelLabel(worker,task))}</h3><p>${esc(worker.detail)}</p>
+    ${worker.workspace ? `<p class="small"><code>${esc(worker.workspace)}</code></p>` : ''}
+    ${worker.commit ? `<p class="small">提交 <code>${esc(worker.commit)}</code></p>` : ''}
+    ${worker.session ? `<details><summary>会话记录</summary><p><code>${esc(worker.session)}</code></p>
+      ${activity.map(e => `<p><strong>${esc(e.type)}</strong> · ${esc(datetime(e.created))}<br>${esc(String(e.data?.text || e.data?.name || e.data?.reason?.kind || '').slice(0,2000))}</p>`).join('') || '<p>暂无原生活动</p>'}</details>` : ''}
+    ${retry ? btn('parallel-retry','安排续跑','play','ghost',`data-task="${task.id}"`) : ''}`;
+}
+function configureParallel() {
+  const p = current(), config = p.parallel_execution || {};
+  openModal('执行岗位 · 并行执行', `<p>每个工作板块使用独立 Git 工作区和可续跑的原生会话，执行主会话负责安排。</p>
+    <label class="checkbox-label"><input type="checkbox" name="enabled" ${config.enabled ? 'checked' : ''}>启用并行执行</label>
+    ${field('同时运行的工作会话', `<input name="limit" type="number" min="1" max="4" required value="${config.limit || 2}">`)}
+    ${formActions('保存')}`, async form => {
+    const values = new FormData(form);
+    await mutate('parallel_configure',{enabled:values.has('enabled'),limit:Number(values.get('limit'))});
+    closeModal();
+  });
+}
+async function parallelOperation(operation, args = {}) {
+  const result = await request('/api/runtime/parallel',{method:'POST',
+    headers:{'Content-Type':'application/json','X-Relay-Client':'panel'},
+    body:JSON.stringify({project_id:current().id,operation,...args})});
+  state.runtime = (await request('/api/state')).runtime;
+  return result;
+}
+function parallelIntegration() {
+  const p = current();
+  const workers = parallelWorkers(p).filter(w => w.status === 'review' && p.tasks.some(t => t.id === w.task && t.status === 'done' && !t.archived));
+  const previous = (state.runtime?.parallel_integrations || []).filter(item => item.project === p.id && item.status === 'ready');
+  openModal('并行成果合入', `${p.parallel_summary ? `<p>${esc(p.parallel_summary)}</p>` : ''}
+    ${workers.map(w => `<label class="checkbox-label"><input type="checkbox" name="task_ids" value="${esc(w.task)}">${esc(w.title)}</label>`).join('') || '<p>暂无通过核验的板块。</p>'}
+    ${previous.map(item => btn('parallel-candidate','查看已有候选','layers','ghost',`data-candidate="${esc(item.id)}"`)).join('')}
+    ${workers.length ? formActions('生成合入候选') : ''}`, workers.length ? async form => {
+    const result = await parallelOperation('prepare',{task_ids:new FormData(form).getAll('task_ids')});
+    showParallelCandidate(result);
+  } : null);
+}
+function showParallelCandidate(candidate) {
+  openModal(candidate.status === 'blocked' ? '合入候选受阻' : '确认合入项目分支',
+    `<p>目标分支 <strong>${esc(candidate.branch)}</strong></p>
+    <ol>${candidate.tasks.map(t=>`<li>${esc(t.title)} · <code>${esc(t.commit.slice(0,12))}</code></li>`).join('')}</ol>
+    <pre>${esc(candidate.diff || candidate.detail || '')}</pre>
+    ${candidate.status === 'ready' ? formActions('确认合入') : ''}`,candidate.status === 'ready' ? async () => {
+    await parallelOperation('apply',{candidate_id:candidate.id,confirm:true});
+    closeModal();
+    render();
+    toast('已合入项目分支。');
+  } : null);
 }
 function acceptance(taskId, approved) {
   openModal(approved ? '确认核验通过' : '交回负责人返修', `${field('核验依据',textarea('evidence',approved ? '填写你实际检查过的结果、命令或交付依据。' : '填写具体未通过项与返修要求。','','required maxlength="10000"'))}${formActions(approved ? '确认通过' : '交回返修')}`,async form => {
@@ -905,7 +979,35 @@ const actions = {
   'deliveries':() => {ui.page='deliveries';render();},
   'delivery-project':el => {ui.project=el.dataset.project;ui.issue=null;ui.chat=false;ui.page='deliveries';localStorage.setItem('relay.project',ui.project);render();},
   'project':el => chooseProject(el.dataset.project),
-  'dispatch':async () => {await mutate('dispatch');toast('任务已进入成员信箱，等待应用领取。');},
+  'parallel-configure':configureParallel,
+  'parallel-integrate':parallelIntegration,
+  'parallel-candidate':el=>showParallelCandidate(state.runtime.parallel_integrations.find(c=>c.id===el.dataset.candidate)),
+  'parallel-retry':el=>{
+    const worker = parallelWorkers(current()).find(w=>w.task===el.dataset.task);
+    openModal('安排板块续跑', `${field('补充指令',textarea('note','可说明本次需要继续处理的内容'))}
+      ${worker.status === 'uncertain' ? '<label class="checkbox-label"><input type="checkbox" name="idle" required>我已核对原生会话，确认可以续跑</label>' : ''}
+      ${formActions('交给主会话')}`,async form=>{
+      const values = new FormData(form);
+      await parallelOperation('retry',{task_id:worker.task,confirmed_idle:values.has('idle'),note:values.get('note')});
+      closeModal();
+      render();
+    });
+  },
+  'dispatch':async () => {
+    const p = current();
+    if (!p.parallel_execution?.enabled) {
+      await mutate('dispatch');
+      toast('任务已进入成员信箱，等待应用领取。');
+      return;
+    }
+    const pending = p.tasks.filter(t=>!t.dispatched&&!t.archived);
+    openModal('选择要派发的工作板块', `${pending.map(t=>`<label class="checkbox-label"><input type="checkbox" name="task_ids" value="${esc(t.id)}" checked>${esc(t.title)} · ${esc(name(t.owner))}</label>`).join('')}
+      ${formActions('确认派发')}`,async form=>{
+      await mutate('dispatch',{task_ids:new FormData(form).getAll('task_ids')});
+      closeModal();
+      toast('所选板块已进入派发队列。');
+    });
+  },
   'resolve':async el => {
     const i = current().issues.find(i => i.id === el.dataset.issue);
     await mutate('resolve',{issue_id:i.id,choice:ui.choices[i.id] || i.options[0]?.id});

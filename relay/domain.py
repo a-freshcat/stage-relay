@@ -339,12 +339,13 @@ class Store:
             db.execute("UPDATE workspace SET body=? WHERE id=1", (json.dumps(state, ensure_ascii=False),))
         return result
 
-    def _apply(self, db, state, action, a, actor):
+    def _apply(self, db, state, action, a, actor, native_worker=False):
         # `summary_request` is deliberately not user-only: the progress supervisor
         # judges when a stage is done, and a summary nobody can ask for is a
         # summary nobody gets. The handler still checks the role and refuses when
         # the supervisor is itself the reporter.
         user_actions = {"project_create", "workspace_set", "demo_create", "demo_reset", "setup_record", "agent_save", "assign", "task_create", "task_edit", "dispatch", "pause", "resolve", "accept", "invite", "remove_member", "project_close", "record_archive", "record_restore", "project_forget", "project_restore", "report_request"}
+        user_actions.add("parallel_configure")
         if action in user_actions and actor != "user":
             raise Invalid("这项操作由用户决定。")
         if action == "setup_record":
@@ -490,6 +491,13 @@ class Store:
             detail.update(text="已恢复演示任务的初始场景")
         elif action == "assign":
             self._assignments(state, a.get("assignments"))
+            new_executor = a["assignments"]["executor"]
+            if p.get("parallel_execution", {}).get("enabled") and new_executor != p["assignments"]["executor"]:
+                if any(t.get("parallel_execution") and not t.get("archived")
+                       and t["status"] in {"queued", "running", "blocked"} for t in p["tasks"]):
+                    raise Invalid("请先完成或回收已有并行板块，再调整执行岗位。")
+                if get(state["agents"], new_executor, "执行成员")["app"] not in {"codex", "dsh"}:
+                    p["parallel_execution"]["enabled"] = False
             previous=p['assignments']['planner']
             if previous!=a['assignments']['planner']:
                 p['review_epoch']=p.get('review_epoch',0)+1
@@ -513,6 +521,10 @@ class Store:
             t.update(title=text(a.get("title"), "板块名称", 150), acceptance=text(a.get("acceptance"), "验收条件", 3000), owner=a["owner"])
             result = t
             detail.update(text=f"更新板块：{t['title']}")
+        elif action == "parallel_configure":
+            from . import parallel
+            result = parallel.configure(db, state, p, a)
+            detail.update(text="已更新执行岗位的并行设置", recipients=[])
         elif action == "dispatch":
             if p["paused"]:
                 raise Invalid("任务处于暂停派发状态。")
@@ -523,8 +535,17 @@ class Store:
             if not p.get("workspace") or not Path(p["workspace"]).is_dir():
                 raise Invalid("请先指定一个可用的本地文件夹作为工作区。")
             pending = [t for t in p["tasks"] if not t["dispatched"] and not t.get("archived")]
+            chosen = a.get("task_ids")
+            if chosen is not None:
+                if (not isinstance(chosen, list) or any(not isinstance(item, str) for item in chosen)
+                        or set(chosen) - {t["id"] for t in pending}):
+                    raise Invalid("请重新选择仍待派发的工作板块。")
+                pending = [t for t in pending if t["id"] in chosen]
             if not pending:
                 raise Invalid("没有待派发的板块，请先添加。")
+            if p.get("parallel_execution", {}).get("enabled"):
+                from . import parallel
+                parallel.register(db, p, pending)
             for t in pending:
                 t["dispatched"] = True
                 t["status"] = "queued"
@@ -558,6 +579,8 @@ class Store:
             result = p
         elif action == "report":
             t = get(p["tasks"], a.get("task_id"), "工作板块")
+            if t.get("parallel_execution") and not native_worker:
+                raise Invalid("并行板块由已绑定的原生工作会话提交核验。")
             if actor != t["owner"]:
                 raise Invalid("只能汇报自己负责的板块。")
             if t.get("archived"):
@@ -604,7 +627,8 @@ class Store:
                 raise Invalid("请选择通过或返修。")
             t.update(status="done" if approved else "queued", review=evidence, reviewed_by=actor)
             p["summary_requested"] = False
-            detail.update(text=f"{'验收通过' if approved else '交回返修'}：{t['title']}", evidence=evidence, recipients=[t["owner"], p["assignments"]["reporter"]])
+            detail.update(text=f"{'验收通过' if approved else '交回返修'}：{t['title']}", task_id=t["id"],
+                          evidence=evidence, recipients=[t["owner"], p["assignments"]["reporter"]])
             result = t
         elif action == "issue_create":
             p["summary_requested"] = False

@@ -1,12 +1,16 @@
 // Headless UI probe: renders the real web/app.js against a minimal DOM shim so
 // the closed-project rail and the cleanup preview modal can be asserted without a
 // browser. No panel process, no network: fetch answers from the qa fixture.
-import {readFileSync, writeFileSync} from 'node:fs';
-import {pathToFileURL} from 'node:url';
-import {resolve} from 'node:path';
+import {execFileSync} from 'node:child_process';
+import {readFileSync} from 'node:fs';
+import {fileURLToPath} from 'node:url';
 
-const root = resolve('.');
-const fixture = JSON.parse(readFileSync(`${root}/qa/ui-fixture/state.json`, 'utf8'));
+const root = fileURLToPath(new URL('../', import.meta.url));
+const fixture = JSON.parse(execFileSync(
+  process.env.PYTHON || 'python',
+  ['-B', '-X', 'utf8', 'qa/ui_fixture.py'],
+  {cwd: root, encoding: 'utf8', timeout: 15000},
+));
 const closed = fixture.projects.find(p => p.title === '结束态渲染');
 const open = fixture.projects.find(p => p.title === '进行中任务');
 
@@ -59,14 +63,13 @@ const FileReader = class { readAsDataURL() { this.onerror?.(new Error('unused'))
 `;
 
 const epilogue = `
-globalThis.__probe = {ui, state: () => state, overview, date, datetime, closedRail, execLog, cards, settingsPage, bootMessage, forgetProject, cleanupPreview, closeProject, chat, currentThread, node, document, listeners, poll, nativeInfo, roleStatus, presence, effortField, decisions, openStage, openStages, render, renderKey, actions, comparableState, issueCard, issuesPage, mentionCount, settleMentions, openMention, reportCard, openReports, cards, audienceTag};
+globalThis.__probe = {ui, state: () => state, overview, date, datetime, closedRail, execLog, cards, settingsPage, bootMessage, forgetProject, cleanupPreview, closeProject, chat, currentThread, node, document, listeners, poll, nativeInfo, roleStatus, presence, effortField, decisions, openStage, openStages, render, renderKey, actions, comparableState, issueCard, issuesPage, mentionCount, settleMentions, openMention, reportCard, openReports, cards, audienceTag, tasks};
 export {};
 `;
 
-const source = readFileSync(`${root}/web/app.js`, 'utf8');
-const probePath = `${root}/qa/.ui-probe.mjs`;
-writeFileSync(probePath, prelude + '\n' + source + '\n' + epilogue);
-await import(pathToFileURL(probePath).href + '?v=' + Date.now());
+const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const moduleBytes = Buffer.from([prelude, source, epilogue].join('\n'), 'utf8');
+await import('data:text/javascript;base64,' + moduleBytes.toString('base64'));
 const probe = globalThis.__probe;
 
 const failures = [];
@@ -494,6 +497,19 @@ await (async () => {
   check('用户与成员同时标注', /发给用户与/.test(probe.audienceTag({audience:{kind:'user_and_member',ids:['codex']}})));
   check('旧消息标为未记录', /未记录/.test(probe.audienceTag({})));
 })();
+
+{
+  const project = {...open, demo:false, assignments:{planner:'codex',executor:'deepseek',reporter:'codex'},
+    parallel_execution:{enabled:true,limit:2},
+    tasks:[{id:'parallel-board',title:'并行板块',owner:'deepseek',status:'done',dispatched:true}]};
+  const runtime = probe.state().runtime;
+  const priorWorkers = runtime.parallel_tasks;
+  runtime.parallel_tasks = [{project:project.id,task:'parallel-board',status:'review',agent:'deepseek'}];
+  const cards = probe.cards(project);
+  check('并行入口只出现在执行卡', (cards.match(/data-action="parallel-configure"/g) || []).length === 1);
+  check('板块显示待合入和合入入口', /待合入/.test(probe.tasks(project)) && /data-action="parallel-integrate"/.test(probe.tasks(project)));
+  runtime.parallel_tasks = priorWorkers;
+}
 
 console.log(failures.length ? `\n${failures.length} FAILED` : '\nALL UI CHECKS PASSED');
 process.exit(failures.length ? 1 : 0);

@@ -1,4 +1,4 @@
-import {readFile} from 'node:fs/promises';
+import {readFile, realpath} from 'node:fs/promises';
 import {pathToFileURL} from 'node:url';
 import {join} from 'node:path';
 
@@ -29,6 +29,28 @@ export async function withSessionModel(ctx, agent, requested, submit) {
   });
 }
 
+export async function resumeBoundSession(ctx, {session, workspace}) {
+  const native = ctx.sessionController.agents;
+  return native.inOrder(session, async () => {
+    if (ctx.agents.get(session)) return;
+    const query = ctx.get('sessionQuery');
+    const observation = await query.observeSession(session);
+    try {
+      const cwd = observation.header.cwd;
+      const normalize = async path => {
+        const resolved = await realpath(path);
+        return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+      };
+      if (observation.header.id !== session || !cwd || await normalize(cwd) !== await normalize(workspace)) {
+        throw new Error('Stage Relay bound workspace mismatch');
+      }
+      await native.resume(session, observation);
+    } finally {
+      observation[Symbol.dispose]();
+    }
+  });
+}
+
 export async function apply(ctx, config) {
   if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(config.panelUrl)) throw new Error('Stage Relay requires a loopback panel URL');
   const {createUserMessage} = await import(pathToFileURL(join(config.runtimeRoot,'node_modules/@deepseek-ai/dsh-llm/lib/index.js')).href);
@@ -36,13 +58,15 @@ export async function apply(ctx, config) {
   let observed=new Set();
   let paused=new Set();
   const outbox=[];
+  const createdOutbox=[];
+  const resumeFailures=new Map();
   async function rpc(action,args) {
     const credentials=JSON.parse(await readFile(config.credentialsFile,'utf8'));
     const token=credentials[config.agentId];
     if(!token) throw new Error('Stage Relay member credentials unavailable');
     const response=await fetch(config.panelUrl+'/bridge',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({action,args}),signal:AbortSignal.timeout(5000)});
     const value=await response.json();
-    if(!response.ok) throw new Error(value.error || 'Stage Relay rejected request');
+    if(!response.ok) throw Object.assign(new Error(value.error || 'Stage Relay rejected request'),{status:response.status});
     return value.result;
   }
   ctx.on('session/event',(session,event)=>{
@@ -76,16 +100,28 @@ export async function apply(ctx, config) {
         // Read the original controller's existing cache without installing a
         // selection on unrelated or child agents.
         const next=agent.model?.current?.() ?? ctx.sessionController.agents?.selections?.get(agent)?.current;
-        return {id:agent.id,title:agent.session.header.title || agent.id,workspace:agent.session.header.cwd || '',status:agent.status,model:header?.config?.model || null,provider:header?.config?.provider || null,nextModel:next?.model || null,nextProvider:next?.provider || null,modelSource:header ? 'native-request-header' : 'unconfirmed'};
+        return {id:agent.id,title:agent.session.header.title || agent.id,workspace:agent.session.header.cwd || '',status:agent.status,model:header?.config?.model || null,provider:header?.config?.provider || null,nextModel:next?.model || null,nextProvider:next?.provider || null,nextEffort:next?.reasoningEffort || null,modelSource:header ? 'native-request-header' : 'unconfirmed'};
       });
-      const result=await rpc('runtime_poll',{app:'dsh',sessions,project_model_selection:true});
+      const controller=ctx.sessionController.agents;
+      const canResume=Boolean(controller?.inOrder && controller?.resume && ctx.get('sessionQuery')?.observeSession);
+      const result=await rpc('runtime_poll',{app:'dsh',sessions,project_model_selection:true,parallel_workers:true,
+        bound_session_resume:canResume,
+        resume_errors:Object.fromEntries([...resumeFailures].map(([id,v])=>[id,v.message]))});
       observed=new Set(result.observed_sessions);
+      for (const id of resumeFailures.keys()) {
+        if (!observed.has(id) || ctx.agents.get(id)) resumeFailures.delete(id);
+      }
       const nextPaused=new Set(result.paused_sessions || []);
       for(const id of nextPaused) {
         if(!paused.has(id)) ctx.agents.get(id)?.cancel({kind:'user'});
       }
       paused=nextPaused;
       while(outbox.length) {await rpc('runtime_event',outbox[0]);outbox.shift();}
+      while(createdOutbox.length) {
+        try {await rpc('runtime_created',createdOutbox[0]);}
+        catch(error) { if (!error.status || error.status>=500) throw error; }
+        createdOutbox.shift();
+      }
       for(const job of result.jobs) {
         if(job.kind==='model-catalog' || job.kind==='model-select') {
           let outcome;
@@ -137,15 +173,24 @@ export async function apply(ctx, config) {
           continue;
         }
         if(job.kind==='create-session') {
+          let created;
           try {
-            const created=await ctx.sessionController.create({cwd:job.workspace});
-            await rpc('runtime_created',{id:job.id,session:created.sessionId});
-          } catch(error) {await rpc('runtime_receipt',{id:job.id,status:'failed',detail:String(error)});}
+            if (job.parallel_task) await rpc('runtime_parallel_check',{id:job.id});
+            created=await ctx.sessionController.create({cwd:job.workspace});
+          } catch(error) {
+            await rpc('runtime_receipt',{id:job.id,status:'failed',detail:String(error)});
+            continue;
+          }
+          createdOutbox.push({id:job.id,session:created.sessionId});
           continue;
         }
         const agent=ctx.agents.get(job.session);
         try {
           if(!agent) throw new Error('The bound native session is no longer loaded');
+          if (job.kind==='parallel-work' || job.kind==='parallel-coordinate') {
+            await rpc('runtime_parallel_check',{id:job.id});
+            if (agent.status==='running') throw new Error('Native session is no longer idle');
+          }
           const input=createUserMessage({content:[{type:'text',text:job.prompt}],source:{kind:'user'}});
           if (job.model_selection) {
             await withSessionModel(ctx,agent,job.model_selection,()=>agent.followup(input));
@@ -158,6 +203,21 @@ export async function apply(ctx, config) {
         // A lost receipt after followup is uncertain, never a failed enqueue.
         // The panel's expired lease prevents automatic duplicate execution.
         await rpc('runtime_receipt',{id:job.id,status:'delivered',detail:`Enqueued through the existing DSH agent.${!job.model_selection && job.mode==='steer' ? 'steer' : 'followup'}()`});
+      }
+      // Restore a conversation without sending anything. The next poll
+      // must advertise it before the panel can lease its outstanding work.
+      const restore=(result.resume_sessions || []).find(entry =>
+        (resumeFailures.get(entry.session)?.retryAt || 0) <= Date.now());
+      if (canResume && restore) {
+        try {
+          await resumeBoundSession(ctx,restore);
+          resumeFailures.delete(restore.session);
+        } catch (error) {
+          const message = error.message === 'Stage Relay bound workspace mismatch'
+            ? '原会话工作区与项目不一致，无法自动恢复。'
+            : 'DSH 暂时无法恢复绑定会话。请在 DSH 中打开该对话。';
+          resumeFailures.set(restore.session,{message,retryAt:Date.now()+30000});
+        }
       }
     } catch { /* Panel outages must not interrupt the original application. */ }
     finally {busy=false;}

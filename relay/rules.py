@@ -12,7 +12,7 @@ without relying on the model's memory.
 # already holds the rules needs in order to receive the new text: `_decide_rules`
 # compares the recorded version and re-sends the full block on any change, so an
 # existing binding picks this up without being rebound.
-VERSION = "stage-relay/rules/v4"
+VERSION = "stage-relay/rules/v7-parallel"
 
 DIGEST = (
     "固定规则 {version}（完整原文随时用 relay_rules 重读；上下文压缩或会话重建后必须先重读一次）。"
@@ -33,6 +33,7 @@ FULL = """你正在通过 Stage Relay 参与用户授权的项目。以下是固
 - 协作工具只使用属于 stage-relay-{agent} 这个 MCP 服务的工具，不要使用其他成员的同名工具。
 - 使用当前原应用的工具、插件、技能及适用的原生子 agent 完成职责；不要用裸模型 API 替代原生能力。
 - 只在项目指定 workspace 内工作，不改动其他任务的会话目录。
+- 并行板块以面板登记的 worktree 为该板块写入范围。监督者可读取登记的 worktree 和提交来核验。执行主会话安排用户已派发的板块，合入项目分支需要用户在面板确认。
 
 二、读取顺序
 1. 先调用 relay_inbox 核对最新状态；唤醒通知只带事件摘要，全文用

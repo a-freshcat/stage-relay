@@ -132,7 +132,10 @@ class CodexHost:
         self.lock=threading.RLock()
         self.stopped=threading.Event()
         with server.store.connect() as db:
-            rows=db.execute('SELECT id,workspace FROM codex_threads WHERE agent=? AND id IN (SELECT session FROM native_bindings WHERE agent=?)',(self.agent,self.agent)).fetchall()
+            rows=db.execute("""SELECT id,workspace FROM codex_threads WHERE agent=? AND id IN (
+                SELECT session FROM native_bindings WHERE agent=?
+                UNION SELECT session FROM parallel_tasks WHERE agent=? AND status<>'closed')""",
+                (self.agent,self.agent,self.agent)).fetchall()
         try:
             for session,workspace in rows:
                 self._resume(session,workspace)
@@ -160,7 +163,7 @@ class CodexHost:
     def _remember(self,result):
         native=result['thread']
         session=native['id']
-        entry={'id':session,'title':native.get('name') or 'Codex 原生工作会话','workspace':result.get('cwd') or native.get('cwd',''),'status':'idle','model':result.get('model'),'provider':result.get('modelProvider') or native.get('modelProvider'),'modelSource':'native-thread-configuration','mode':'codex-native-harness'}
+        entry={'id':session,'title':native.get('name') or native.get('preview') or 'Codex 原生工作会话','workspace':result.get('cwd') or native.get('cwd',''),'status':'idle','model':result.get('model'),'provider':result.get('modelProvider') or native.get('modelProvider'),'modelSource':'native-thread-configuration','mode':'codex-native-harness'}
         with self.lock:self.sessions[session]=entry
         with self.server.store.connect() as db:
             db.execute('INSERT OR REPLACE INTO codex_threads VALUES(?,?,?)',(session,self.agent,entry['workspace']))
@@ -220,17 +223,28 @@ class CodexHost:
 
     def _job(self,job):
         session=job.get('session')
+        if job.get('parallel_task') or job['kind'] in {'parallel-coordinate', 'parallel-work'}:
+            self.server.runtime.check_parallel(self.agent, job['id'])
         if job['kind']=='create-session':
             result=self.rpc.request('thread/start',{'cwd':job['workspace'],'sandbox':'workspace-write','approvalPolicy':'on-request','serviceName':'stage-relay','ephemeral':False})
             # An untouched empty thread may not yet have a durable rollout.
             # Persist native metadata before recording a resumable binding.
-            self.rpc.request('thread/name/set',{'threadId':result['thread']['id'],'name':'Stage Relay 工作会话'})
-            result['thread']['name']='Stage Relay 工作会话'
+            title = job.get('title') or 'Stage Relay 工作会话'
+            self.rpc.request('thread/name/set',{'threadId':result['thread']['id'],'name':title})
+            result['thread']['name']=title
             entry=self._remember(result)
             self.server.runtime.created(self.agent,{'id':job['id'],'session':entry['id']})
             self._event(entry['id'],'session/config',{'model':entry['model'],'provider':entry['provider'],'source':'native-thread-configuration'})
             return
-        if session not in self.sessions:raise NativeError('Bound Codex native thread unavailable')
+        if job['kind'] == 'archive-session':
+            if session in self.active:
+                self.rpc.request('turn/interrupt', {'threadId': session, 'turnId': self.active[session]})
+            self.rpc.request('thread/archive', {'threadId': session})
+            self.server.runtime.receipt(self.agent, {'id': job['id'], 'status': 'delivered',
+                                                     'detail': 'Archived via Codex app-server'})
+            return
+        if job['kind'] != 'model-catalog' and session not in self.sessions:
+            raise NativeError('Bound Codex native thread unavailable')
         if job['kind']=='model-catalog':
             result=self.rpc.request('model/list',{'limit':100,'includeHidden':False})
             # `supportedReasoningEfforts` is what this model advertises, and
@@ -272,6 +286,7 @@ class CodexHost:
             self.server.runtime.receipt(self.agent,{'id':job['id'],'status':'delivered','result':{'selected':selected}})
         else:
             text=[{'type':'text','text':job['prompt'],'text_elements':[]}]
+            receipt = {'id':job['id'],'status':'delivered','detail':'Accepted by the installed Codex native harness'}
             if job.get('mode')=='steer' and session in self.active:
                 self.rpc.request('turn/steer',{'threadId':session,'expectedTurnId':self.active[session],'input':text})
             else:
@@ -280,10 +295,21 @@ class CodexHost:
                 # `turn/start.effort` overrides the depth for this turn and the
                 # following ones; omitting it keeps the thread's own setting.
                 if self.sessions[session].get('nextEffort'):options['effort']=self.sessions[session]['nextEffort']
+                selected = job.get('model_selection')
+                if selected:
+                    if selected['provider'] and selected['provider'] != self.sessions[session]['provider']:
+                        raise NativeError('项目模型的提供商与当前 Codex 会话不一致。')
+                    options['model'] = selected['model']
+                    if self.sessions[session].get('nextModel') != selected['model']:
+                        options.pop('effort', None)
+                    if selected.get('reasoningEffort'):
+                        options['effort'] = selected['reasoningEffort']
                 result=self.rpc.request('turn/start',options)
                 self.active[session]=result['turn']['id']
                 with self.lock:self.sessions[session]['status']='running'
-            self.server.runtime.receipt(self.agent,{'id':job['id'],'status':'delivered','detail':'Accepted by the installed Codex native harness'})
+                if job['kind'] in {'parallel-coordinate', 'parallel-work'}:
+                    receipt['result'] = {'turn_id': self.active[session]}
+            self.server.runtime.receipt(self.agent,receipt)
 
     def _loop(self):
         paused=set()
@@ -294,7 +320,8 @@ class CodexHost:
                     except queue.Empty:break
                     self._notification(message)
                 with self.lock:catalog=[dict(s) for s in self.sessions.values()]
-                result=self.server.runtime.poll(self.agent,{'app':'codex','source':'codex-app-server','sessions':catalog})
+                result=self.server.runtime.poll(self.agent,{'app':'codex','source':'codex-app-server','sessions':catalog,
+                                                            'parallel_workers':True})
                 next_paused=set(result['paused_sessions'])
                 for session in next_paused-paused:
                     if session in self.active:

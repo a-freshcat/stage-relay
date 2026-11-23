@@ -25,11 +25,12 @@ from .cleanup import Cleanup, scratch_for
 from .connections import Connections
 from .native_apps import open_application
 from .runtime import Runtime
+from . import parallel
 from .codex import CodexManager, NativeError
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "web"
-USER_ACTIONS = {"project_create", "workspace_set", "demo_create", "demo_reset", "agent_save", "assign", "task_create", "task_edit", "dispatch", "pause", "resolve", "accept", "summary_request", "invite", "remove_member", "issue_create", "message", "project_message", "project_close", "record_archive", "record_restore", "project_forget", "project_restore", "mentions_read", "report_request", "report_fail"}
+USER_ACTIONS = {"project_create", "workspace_set", "demo_create", "demo_reset", "agent_save", "assign", "task_create", "task_edit", "dispatch", "pause", "resolve", "accept", "summary_request", "invite", "remove_member", "issue_create", "message", "project_message", "project_close", "record_archive", "record_restore", "project_forget", "project_restore", "mentions_read", "report_request", "report_fail", "parallel_configure"}
 SETTINGS_KINDS = {
     # Only these app-level leftovers may ever be listed for cleanup, and only
     # after the referenced project is gone. Sessions and credentials are not here.
@@ -413,6 +414,8 @@ class Handler(BaseHTTPRequestHandler):
                 action = body.get("action")
                 if action == 'runtime_poll':
                     result = self.server.runtime.poll(actor,body.get('args',{}))
+                elif action == 'runtime_parallel_check':
+                    result = self.server.runtime.check_parallel(actor,body.get('args',{}).get('id'))
                 elif action == 'runtime_receipt':
                     result = self.server.runtime.receipt(actor,body.get('args',{}))
                 elif action == 'runtime_event':
@@ -469,6 +472,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(self.server.runtime.model_command(body.get('project_id'),body.get('agent_id'),body.get('operation'),body.get('selection')))
             elif path == '/api/runtime/create':
                 self.json(self.server.runtime.create_session(body.get('project_id'),body.get('agent_id'),replace=body.get('replace') is True))
+            elif path == '/api/runtime/parallel':
+                self.json(parallel.control(self.server.store, body.get('operation'), body))
             elif path == '/api/native/antigravity/sessions':
                 self.json(self.antigravity_sessions(body.get('project_id')))
                 return
