@@ -252,8 +252,9 @@ class ConnectionSetup(unittest.TestCase):
         self.connections.commit(plan["plan_id"],True)
         source=target.read_text(encoding="utf-8")
         self.assertTrue(source.startswith(original))
-        self.assertIn("@deepseek-ai/dsh-mcp-client",source)
-        self.assertIn('- insert:\n  - id: stage-relay-deepseek',source)
+        self.assertNotIn("name: '@deepseek-ai/dsh-mcp-client'",source)
+        self.assertIn('"mcpClient": {"serverName": "stage-relay-deepseek"',source)
+        self.assertIn('- insert:\n  - id: stage-relay-deepseek-native',source)
         self.connections.validate_yaml(source)
         # Check actual DSH patch composition, not merely YAML syntax: otherwise
         # unknown plain-id rows parse successfully but never mount a plugin.
@@ -262,7 +263,7 @@ class ConnectionSetup(unittest.TestCase):
         composition=subprocess.run(['node','--input-type=module','-e',script,str(yaml_module),boot],input=source,encoding='utf8',capture_output=True,timeout=15)
         self.assertEqual(composition.returncode,0,composition.stderr)
         rows=json.loads(composition.stdout)
-        self.assertEqual([r['id'] for r in rows],['keep-plugin','stage-relay-deepseek','stage-relay-deepseek-native'])
+        self.assertEqual([r['id'] for r in rows],['keep-plugin','stage-relay-deepseek-native'])
         self.assertTrue(rows[0]['enabled'])
         plan=self.connections.prepare(agent,remove=True)
         self.connections.commit(plan["plan_id"],True)

@@ -4,10 +4,12 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import subprocess
 import threading
 import time
 from pathlib import Path
+from urllib.parse import unquote
 
 from .domain import Invalid, uid
 from .native_apps import codex_executable
@@ -15,6 +17,55 @@ from .native_apps import codex_executable
 
 class NativeError(Exception):
     pass
+
+
+_IMAGE_LINK = re.compile(
+    r"\]\((?:<([^<>\r\n]+?\.(?:png|jpe?g|webp|gif))>|([^<>()\r\n]+?\.(?:png|jpe?g|webp|gif)))\)"
+    r"|(?<![\w:/])((?:[a-z]:[\\/]|/)[^\s<>()`]+?\.(?:png|jpe?g|webp|gif))(?=$|[\s<>()`，。])",
+    re.IGNORECASE,
+)
+
+
+def activity_image_paths(event, workspace, session):
+    data = event.get("data", {})
+    if event.get("type") == "tool/result" and data.get("nativeType") == "imageGeneration":
+        values = [(data.get("image") or {}).get("path")]
+    elif event.get("type") == "assistant/message":
+        values = [unquote(angle or markdown or absolute)
+                  for angle, markdown, absolute in _IMAGE_LINK.findall(data.get("text") or "")[:12]]
+    else:
+        values = []
+    paths = {}
+    for index, value in enumerate(values):
+        if value and not Path(value).is_absolute() and workspace and "://" not in value:
+            value = str(Path(workspace) / value)
+        path = generated_image_path(value, workspace, session)
+        if path and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif"} and path not in paths.values():
+            paths[index] = path
+    return paths
+
+
+def generated_image_path(value, workspace, session):
+    """Accept saved images inside this conversation's output or workspace."""
+    if not isinstance(value, str) or not value or not Path(value).is_absolute():
+        return None
+    if not session or Path(session).name != session or session in {".", ".."}:
+        return None
+    try:
+        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
+        session_root = home / "generated_images" / session
+        roots = [session_root]
+        if workspace and Path(workspace).is_absolute():
+            roots.append(Path(workspace).resolve())
+        path = Path(value)
+        if not any(path.is_relative_to(root) for root in roots):
+            return None
+        path = path.resolve(strict=True)
+        if any(path.is_relative_to(root) for root in roots) and path.is_file():
+            return path
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
 
 
 class NativeRPC:
@@ -116,6 +167,35 @@ class NativeRPC:
                     except subprocess.TimeoutExpired:self.process.kill()
 
 
+def codex_models(rpc, provider=''):
+    models = []
+    params = {'limit': 100, 'includeHidden': False}
+    while True:
+        result = rpc.request('model/list', params)
+        for model in result.get('data', []):
+            entry = dict(provider=provider, model=model['model'], label=model.get('displayName') or model['model'])
+            efforts = [e['reasoningEffort'] for e in model.get('supportedReasoningEfforts') or []
+                       if isinstance(e, dict) and e.get('reasoningEffort')]
+            if efforts:
+                entry['efforts'] = efforts
+                if model.get('defaultReasoningEffort'):
+                    entry['effortDefault'] = model['defaultReasoningEffort']
+            models.append(entry)
+        cursor = result.get('nextCursor')
+        if not cursor or cursor == params.get('cursor'):
+            return models
+        params = {**params, 'cursor': cursor}
+
+
+def validate_codex_model(models, selected):
+    model = next((m for m in models if m['model'] == selected.get('model')), None)
+    if not model:
+        raise NativeError('所选模型已不在 Codex 原生目录中，请重新选择。')
+    effort = selected.get('reasoningEffort')
+    if effort and effort not in model.get('efforts', []):
+        raise NativeError('该模型不支持的思考深度：' + str(effort))
+
+
 class CodexHost:
     """One native Codex harness per connected member, with durable own threads."""
     def __init__(self, server, member):
@@ -132,7 +212,10 @@ class CodexHost:
         self.lock=threading.RLock()
         self.stopped=threading.Event()
         with server.store.connect() as db:
-            rows=db.execute('SELECT id,workspace FROM codex_threads WHERE agent=? AND id IN (SELECT session FROM native_bindings WHERE agent=?)',(self.agent,self.agent)).fetchall()
+            rows=db.execute("""SELECT id,workspace FROM codex_threads WHERE agent=? AND id IN (
+                SELECT session FROM native_bindings WHERE agent=?
+                UNION SELECT session FROM parallel_tasks WHERE agent=? AND status<>'closed')""",
+                (self.agent,self.agent,self.agent)).fetchall()
         try:
             for session,workspace in rows:
                 self._resume(session,workspace)
@@ -160,7 +243,7 @@ class CodexHost:
     def _remember(self,result):
         native=result['thread']
         session=native['id']
-        entry={'id':session,'title':native.get('name') or 'Codex 原生工作会话','workspace':result.get('cwd') or native.get('cwd',''),'status':'idle','model':result.get('model'),'provider':result.get('modelProvider') or native.get('modelProvider'),'modelSource':'native-thread-configuration','mode':'codex-native-harness'}
+        entry={'id':session,'title':native.get('name') or native.get('preview') or 'Codex 原生工作会话','workspace':result.get('cwd') or native.get('cwd',''),'status':'idle','model':result.get('model'),'provider':result.get('modelProvider') or native.get('modelProvider'),'modelSource':'native-thread-configuration','mode':'codex-native-harness'}
         with self.lock:self.sessions[session]=entry
         with self.server.store.connect() as db:
             db.execute('INSERT OR REPLACE INTO codex_threads VALUES(?,?,?)',(session,self.agent,entry['workspace']))
@@ -216,52 +299,44 @@ class CodexHost:
                 if method=='item/started':self._event(session,'tool/call',data)
                 else:
                     data.update(status=item.get('status'),isError=item.get('status') in {'failed','declined'},output=str(item.get('aggregatedOutput',''))[:2000])
+                    if kind == 'imageGeneration' and not data['isError']:
+                        path = generated_image_path(item.get('savedPath'), self.sessions[session].get('workspace'), session)
+                        if path:
+                            data['image'] = {'path': str(path), 'name': path.name}
                     self._event(session,'tool/result',data)
 
     def _job(self,job):
         session=job.get('session')
+        if job.get('parallel_task') or job['kind'] in {'parallel-coordinate', 'parallel-work'}:
+            self.server.runtime.check_parallel(self.agent, job['id'])
         if job['kind']=='create-session':
             result=self.rpc.request('thread/start',{'cwd':job['workspace'],'sandbox':'workspace-write','approvalPolicy':'on-request','serviceName':'stage-relay','ephemeral':False})
             # An untouched empty thread may not yet have a durable rollout.
             # Persist native metadata before recording a resumable binding.
-            self.rpc.request('thread/name/set',{'threadId':result['thread']['id'],'name':'Stage Relay 工作会话'})
-            result['thread']['name']='Stage Relay 工作会话'
+            title = job.get('title') or 'Stage Relay 工作会话'
+            self.rpc.request('thread/name/set',{'threadId':result['thread']['id'],'name':title})
+            result['thread']['name']=title
             entry=self._remember(result)
             self.server.runtime.created(self.agent,{'id':job['id'],'session':entry['id']})
             self._event(entry['id'],'session/config',{'model':entry['model'],'provider':entry['provider'],'source':'native-thread-configuration'})
             return
-        if session not in self.sessions:raise NativeError('Bound Codex native thread unavailable')
+        if job['kind'] == 'archive-session':
+            if session in self.active:
+                self.rpc.request('turn/interrupt', {'threadId': session, 'turnId': self.active[session]})
+            self.rpc.request('thread/archive', {'threadId': session})
+            self.server.runtime.receipt(self.agent, {'id': job['id'], 'status': 'delivered',
+                                                     'detail': 'Archived via Codex app-server'})
+            return
+        if job['kind'] != 'model-catalog' and session not in self.sessions:
+            raise NativeError('Bound Codex native thread unavailable')
         if job['kind']=='model-catalog':
-            result=self.rpc.request('model/list',{'limit':100,'includeHidden':False})
-            # `supportedReasoningEfforts` is what this model advertises, and
-            # `turn/start.effort` must be one of those values. A model without the
-            # list gets no depth selector instead of a value the server refuses.
-            models=[]
-            for m in result.get('data',[]):
-                entry={'provider':self.sessions[session]['provider'],'model':m['model'],
-                       'label':m.get('displayName') or m['model']}
-                efforts=[e.get('reasoningEffort') for e in (m.get('supportedReasoningEfforts') or [])
-                         if isinstance(e,dict) and e.get('reasoningEffort')]
-                if efforts:
-                    entry['efforts']=efforts
-                    if m.get('defaultReasoningEffort'):
-                        entry['effortDefault']=m['defaultReasoningEffort']
-                models.append(entry)
+            models = codex_models(self.rpc, self.sessions.get(session, {}).get('provider') or '')
             self.server.runtime.receipt(self.agent,{'id':job['id'],'status':'delivered','result':{'models':models}})
         elif job['kind']=='model-select':
             selected=job['selection']
             if selected['provider']!=self.sessions[session]['provider']:raise NativeError('Changing the native model provider requires reconnecting the original harness configuration')
-            available=self.rpc.request('model/list',{'limit':100,'includeHidden':False})
-            offered={m['model']:m for m in available.get('data',[])}
-            if selected['model'] not in offered:raise NativeError('Model is not available in the native Codex catalog')
-            effort=selected.get('reasoningEffort')
-            if effort:
-                # Only an advertised value is accepted; the server types this as a
-                # free string, so the panel is what keeps it honest.
-                allowed={e.get('reasoningEffort') for e in (offered[selected['model']].get('supportedReasoningEfforts') or [])
-                         if isinstance(e,dict)}
-                if effort not in allowed:
-                    raise NativeError('该模型不支持的思考深度：'+str(effort))
+            validate_codex_model(codex_models(self.rpc), selected)
+            effort = selected.get('reasoningEffort')
             # This thread is already owned by this app-server. Reattaching it
             # just to change a model can contend with its active writer.
             if session in self.active:raise NativeError('请等当前原生执行结束后再切换模型。')
@@ -272,6 +347,7 @@ class CodexHost:
             self.server.runtime.receipt(self.agent,{'id':job['id'],'status':'delivered','result':{'selected':selected}})
         else:
             text=[{'type':'text','text':job['prompt'],'text_elements':[]}]
+            receipt = {'id':job['id'],'status':'delivered','detail':'Accepted by the installed Codex native harness'}
             if job.get('mode')=='steer' and session in self.active:
                 self.rpc.request('turn/steer',{'threadId':session,'expectedTurnId':self.active[session],'input':text})
             else:
@@ -280,10 +356,21 @@ class CodexHost:
                 # `turn/start.effort` overrides the depth for this turn and the
                 # following ones; omitting it keeps the thread's own setting.
                 if self.sessions[session].get('nextEffort'):options['effort']=self.sessions[session]['nextEffort']
+                selected = job.get('model_selection')
+                if selected:
+                    if selected['provider'] and selected['provider'] != self.sessions[session]['provider']:
+                        raise NativeError('项目模型的提供商与当前 Codex 会话不一致。')
+                    options['model'] = selected['model']
+                    if self.sessions[session].get('nextModel') != selected['model']:
+                        options.pop('effort', None)
+                    if selected.get('reasoningEffort'):
+                        options['effort'] = selected['reasoningEffort']
                 result=self.rpc.request('turn/start',options)
                 self.active[session]=result['turn']['id']
                 with self.lock:self.sessions[session]['status']='running'
-            self.server.runtime.receipt(self.agent,{'id':job['id'],'status':'delivered','detail':'Accepted by the installed Codex native harness'})
+                if job['kind'] in {'parallel-coordinate', 'parallel-work'}:
+                    receipt['result'] = {'turn_id': self.active[session]}
+            self.server.runtime.receipt(self.agent,receipt)
 
     def _loop(self):
         paused=set()
@@ -294,7 +381,8 @@ class CodexHost:
                     except queue.Empty:break
                     self._notification(message)
                 with self.lock:catalog=[dict(s) for s in self.sessions.values()]
-                result=self.server.runtime.poll(self.agent,{'app':'codex','source':'codex-app-server','sessions':catalog})
+                result=self.server.runtime.poll(self.agent,{'app':'codex','source':'codex-app-server','sessions':catalog,
+                                                            'parallel_workers':True})
                 next_paused=set(result['paused_sessions'])
                 for session in next_paused-paused:
                     if session in self.active:

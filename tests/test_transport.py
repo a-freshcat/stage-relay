@@ -12,6 +12,7 @@ from pathlib import Path
 
 from relay.domain import Store
 from relay.httpd import PanelServer
+from relay.presence import presence_path
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -20,21 +21,22 @@ ROOT = Path(__file__).resolve().parent.parent
 class Transport(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="test-state-", dir=ROOT / "qa")
+        self.addCleanup(self.temp.cleanup)
         assert Path(self.temp.name).resolve().is_relative_to((ROOT / "qa").resolve())
         self.store = Store(Path(self.temp.name) / "state.sqlite3")
         self.server = PanelServer(("127.0.0.1", 0), self.store, connection_home=Path(self.temp.name) / "fake-home")
+        self.addCleanup(self.server.server_close)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
+        self.addCleanup(self.stop_server)
         self.port = self.server.server_port
         _, _, headers = self.http("GET", "/")
         self.cookie = headers["Set-Cookie"].split(";")[0]
         self.p = self.store.apply("project_create", {"title":"接口联调", "goal":"验证真实 HTTP 与 MCP stdio 的跨会话交接", "workspace":self.temp.name})
 
-    def tearDown(self):
+    def stop_server(self):
         self.server.shutdown()
-        self.server.server_close()
         self.thread.join(timeout=3)
-        self.temp.cleanup()
 
     def http(self, method, path, value=None, headers=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
@@ -51,19 +53,62 @@ class Transport(unittest.TestCase):
     def agent_http(self, action, args=None, agent="deepseek"):
         return self.http("POST","/bridge",{"action":action,"args":args or {}},{"Content-Type":"application/json","Authorization":"Bearer "+self.server.credentials[agent]})
 
+    def bridge_command(self, agent, data_dir=None):
+        executable = os.environ.get("RELAY_TEST_BRIDGE_EXE")
+        command = [executable] if executable else [sys.executable, str(ROOT / "bridge.py")]
+        return command + ["--agent", agent, "--port", str(self.port), "--data-dir", data_dir or self.temp.name]
+
     def mcp(self, agent, calls, env=None):
         requests = [
             {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"relay-test","version":"1"}}},
             {"jsonrpc":"2.0","method":"notifications/initialized"},
         ]
         requests.extend({"jsonrpc":"2.0","id":n+2,"method":"tools/call","params":{"name":name,"arguments":args}} for n,(name,args) in enumerate(calls))
-        executable = os.environ.get("RELAY_TEST_BRIDGE_EXE")
-        command = [executable] if executable else [sys.executable,str(ROOT / "bridge.py")]
-        completed = subprocess.run(command+["--agent",agent,"--port",str(self.port),"--data-dir",self.temp.name], input="\n".join(json.dumps(r) for r in requests)+"\n", text=True,encoding="utf-8",capture_output=True,timeout=20,cwd=ROOT,env=env)
+        completed = subprocess.run(self.bridge_command(agent), input="\n".join(json.dumps(r) for r in requests)+"\n", text=True,encoding="utf-8",capture_output=True,timeout=20,cwd=ROOT,env=env)
         self.assertEqual(completed.returncode,0,completed.stderr)
         responses = [json.loads(line) for line in completed.stdout.splitlines()]
         self.assertEqual(len(responses),len(calls)+1)
         return responses[1:]
+
+    def test_bridge_exits_without_opening_tools_for_an_offline_store(self):
+        other_store = Path(self.temp.name) / "offline"
+        other_store.mkdir()
+        marker = presence_path(other_store, self.port)
+        # An old marker for a running PID must expire, and a fresh marker for a
+        # dead PID must also fail closed. The real server uses a different store.
+        for entry in (None, {"pid": os.getpid(), "instance": "expired"},
+                      {"pid": 0x7FFF_FFFF, "instance": "crashed"}):
+            if entry:
+                marker.write_text(json.dumps(entry), encoding="utf-8")
+                if entry["instance"] == "expired":
+                    os.utime(marker, (1, 1))
+            with subprocess.Popen(self.bridge_command("codex", str(other_store)), stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=ROOT) as child:
+                try:
+                    self.assertEqual(child.wait(timeout=7), 0)
+                    self.assertEqual(child.stdout.read(), b"")
+                    self.assertEqual(child.stderr.read(), b"")
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+
+    def test_idle_mcp_bridge_releases_process_when_panel_stops(self):
+        with subprocess.Popen(self.bridge_command("codex"), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, encoding="utf-8", cwd=ROOT) as child:
+            try:
+                child.stdin.write('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n')
+                child.stdin.flush()
+                replies = []
+                reader = threading.Thread(target=lambda: replies.append(child.stdout.readline()), daemon=True)
+                reader.start()
+                reader.join(timeout=7)
+                self.assertFalse(reader.is_alive())
+                self.assertEqual(json.loads(replies[0])["result"]["serverInfo"]["name"], "stage-relay")
+                self.stop_server()
+                self.assertEqual(child.wait(timeout=6), 0)
+            finally:
+                if child.poll() is None:
+                    child.kill()
 
     def test_mcp_inbox_bypasses_inherited_http_proxy(self):
         requests = []
@@ -307,6 +352,71 @@ class Transport(unittest.TestCase):
         status,body,_=self.http("GET",f"/api/export?project={self.p['id']}",headers={"Cookie":self.cookie})
         self.assertEqual(status,200)
         self.assertIn("接口联调",body.decode("utf-8"))
+
+    def test_panel_can_open_a_saved_image_from_its_bound_codex_conversation(self):
+        from relay.codex import CodexHost
+        session = "native-image-test"
+        workspace = Path(self.temp.name).resolve()
+        image = workspace / "proof.png"
+        contents = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==")
+        image.write_bytes(contents)
+        runtime = self.server.runtime
+        runtime.poll("codex", {"sessions": [{"id": session, "workspace": str(workspace)}]})
+        runtime.bind(self.p["id"], "codex", session)
+        with self.store.connect() as db:
+            db.execute("INSERT INTO codex_threads VALUES(?,?,?)", (session, "codex", str(workspace)))
+        host = CodexHost.__new__(CodexHost)
+        host.agent, host.server, host.seq = "codex", self.server, {}
+        host.sessions = {session: {"workspace": str(workspace)}}
+        host._notification({"method": "item/completed", "params": {"threadId": session, "item": {
+            "id": "image-1", "type": "imageGeneration", "status": "completed", "savedPath": str(image),
+        }}})
+        entry, = runtime.snapshot()["images"]
+        route = f"/api/native/codex/image?project={self.p['id']}&agent=codex&session={session}&seq={entry['seq']}"
+        self.assertEqual(self.http("GET", route)[0], 403)
+        status, data, headers = self.http("GET", route, headers={"Cookie": self.cookie})
+        self.assertEqual((status, data, headers["Content-Type"]), (200, contents, "image/png"))
+        self.assertEqual(self.http("GET", route.replace(self.p["id"], "other"), headers={"Cookie": self.cookie})[0], 400)
+        screenshot = workspace / "review preview.png"
+        screenshot.write_bytes(contents)
+        host._notification({"method": "item/completed", "params": {"threadId": session, "item": {
+            "id": "message-1", "type": "agentMessage", "text": "完成了 [视频](review.mp4) · [预览](<review preview.png>)。",
+        }}})
+        candidate = next(e for e in runtime.snapshot()["images"] if e["name"] == screenshot.name)
+        self.assertEqual(runtime.generated_image(self.p["id"], "codex", session, candidate["seq"]), screenshot)
+
+    def test_mcp_resolves_uploaded_attachment_for_the_authorized_message(self):
+        headers = {"Cookie": self.cookie, "Content-Type": "application/json", "X-Relay-Client": "panel"}
+        raw = b"local attachment contents"
+        status, body, _ = self.http("POST", "/api/upload", {
+            "name": "参考资料.txt", "data": base64.b64encode(raw).decode(), "project_id": self.p["id"],
+        }, headers)
+        self.assertEqual(status, 200)
+        file_id = json.loads(body)["id"]
+        status, body, _ = self.user("project_message", body="请读取原件",
+                                    mentions=["deepseek"], attachments=[{"id": file_id}])
+        self.assertEqual(status, 200, body.decode("utf-8"))
+        message = json.loads(body)["result"]
+        args = {"project_id": self.p["id"], "message_id": message["id"]}
+        ok, wrong = [r["result"] for r in self.mcp("deepseek", [
+            ("relay_attachments", args), ("relay_attachments", {**args, "message_id": "missing"}),
+        ])]
+        self.assertFalse(ok["isError"], ok)
+        attachment, = json.loads(ok["content"][0]["text"])["attachments"]
+        self.assertEqual(attachment["name"], "参考资料.txt")
+        self.assertEqual(attachment["mime_type"], "text/plain")
+        self.assertEqual(Path(attachment["local_path"]), Path(self.temp.name) / "uploads" / file_id)
+        self.assertEqual(Path(attachment["local_path"]).read_bytes(), raw)
+        self.assertTrue(wrong["isError"])
+        denied, = self.mcp("antigravity", [("relay_attachments", args)])
+        self.assertTrue(denied["result"]["isError"])
+        other = self.store.apply("project_create", {"title": "另一项目", "goal": "边界", "workspace": self.temp.name})
+        self.assertEqual(self.user("project_message", project_id=other["id"], body="跨项目",
+                                   attachments=[{"id": file_id}])[0], 400)
+        from relay.brief import brief
+        wake = brief(self.store.read_project("deepseek", self.p["id"]), "deepseek",
+                     "project_message", "user", {"message_id": message["id"]})
+        self.assertEqual(wake["attachment_reader"]["arguments"], args)
 
     def test_bad_input_does_not_stop_server(self):
         self.assertEqual(self.user("issue_create",title="x",body="x",options=[42])[0],400)

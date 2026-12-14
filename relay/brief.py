@@ -89,6 +89,7 @@ def project_summary(project):
         "closed_at": project.get("closed_at"),
         "retention_days": project.get("retention_days"),
         "assignments": project.get("assignments", {}),
+        **({"discussion": True, "discussion_members": project["discussion_members"]} if project.get("discussion") else {}),
         "workspace": project.get("workspace", ""),
         "summary_requested": project.get("summary_requested", False),
         "review_epoch": project.get("review_epoch", 0),
@@ -186,6 +187,9 @@ def brief(project, agent, kind, actor, detail, seq=None):
             "detail": trimmed(detail, PREVIEW if preview else SHORT),
         },
     }
+    workspace = project.get("discussion_workspaces", {}).get(agent)
+    if workspace:
+        data["project"]["workspace"] = workspace
     context = {}
     task = task_view(find(project.get("tasks", []), detail.get("task_id")), preview=preview)
     if task:
@@ -199,6 +203,15 @@ def brief(project, agent, kind, actor, detail, seq=None):
         context["summary"] = _clip(project["summary"].get("body", ""))
     if context:
         data["context"] = context
+    if kind in {"project_message", "message"}:
+        focused = (context.get("chat") or issue or {}).get("focus_messages", [])
+        message_id = detail.get("message_id")
+        if any(m["id"] == message_id and m.get("attachments") for m in focused):
+            args = {"project_id": project["id"], "message_id": message_id}
+            if kind == "message":
+                args["issue_id"] = detail["issue_id"]
+            data["attachment_reader"] = {"tool": "relay_attachments", "arguments": args,
+                                         "hint": "按工具返回的本机路径只读打开原件。"}
     reply = reply_target(project, agent, kind, detail, seq)
     if reply:
         data["reply"] = reply

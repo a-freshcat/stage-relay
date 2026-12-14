@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import secrets
 import sys
+import threading
+import time
 from pathlib import Path
 from http.client import HTTPConnection, HTTPException
 from . import __version__, rules
+from .presence import active_instance, presence_path
 
 
 def schema(properties=None, required=None):
@@ -28,11 +32,12 @@ TOOLS = [
     {"name": "relay_project", "description": "按需读取一个项目的完整记录：全部板块与证据、议题全部消息、项目群聊全文、决定历史。", "inputSchema": schema(PROJECT, ["project_id"])},
     {"name": "relay_task", "description": "按需读取一个工作板块的完整记录，含执行依据、核验依据与历史核验参考。", "inputSchema": schema(PROJECT | {"task_id": STR}, ["project_id", "task_id"])},
     {"name": "relay_issue", "description": "按需读取一个议题的完整记录，含全部消息、附件与决定。", "inputSchema": schema(PROJECT | {"issue_id": STR}, ["project_id", "issue_id"])},
-    {"name": "relay_message", "description": "按需读取单条消息原文（项目群聊或议题消息）；给出 issue_id 时只在该议题内查找。", "inputSchema": schema(PROJECT | {"message_id": STR, "issue_id": STR}, ["project_id", "message_id"])},
+    {"name": "relay_message", "description": "按需读取单条消息原文（项目群聊或议题消息）；给出 issue_id 时只在该议题内查找。需要打开附件原件时调用 relay_attachments。", "inputSchema": schema(PROJECT | {"message_id": STR, "issue_id": STR}, ["project_id", "message_id"])},
+    {"name": "relay_attachments", "description": "查询一条群聊消息的附件原件位置。返回本机安装数据目录内的只读文件路径、原名、大小和媒体类型。按返回的 local_path 用原应用的文件工具读取，勿修改原件。", "inputSchema": schema(PROJECT | {"message_id": STR, "issue_id": STR}, ["project_id", "message_id"])},
     {"name": "relay_list", "description": "分页读取一个项目的完整条目（tasks / issues / chat / messages / events），逐条为全文并返回 total 与 next_offset；取单条时用 relay_task / relay_issue / relay_message 更省。", "inputSchema": schema(PROJECT | {"kind": {"enum": ["tasks", "issues", "chat", "messages", "events"]}, "offset": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 200}, "issue_id": STR}, ["project_id", "kind"])},
     {"name": "relay_event", "description": "按需读取一条协作事件的完整原文（按 seq）。", "inputSchema": schema(PROJECT | {"seq": INT}, ["project_id", "seq"])},
     {"name": "relay_report", "description": "汇报自己负责且已派发的板块进展。review 表示待核验，必须提供文件改动、命令和实际检查结果。不能自行标记验收通过。", "inputSchema": schema(PROJECT | {"task_id": STR, "status": {"enum": ["running", "review"]}, "evidence": STR}, ["project_id", "task_id", "status", "evidence"])},
-    {"name": "relay_raise_issue", "description": "遇到阻碍、分歧或新提案时建立议题并邀请相关成员。列出 task_ids 只暂停受影响板块；需用户决定时提供至少两个带影响说明的选项。", "inputSchema": schema(PROJECT | {"title": STR, "body": STR, "members": {"type": "array", "items": STR}, "task_ids": {"type": "array", "items": STR}, "options": {"type": "array", "maxItems": 4, "items": schema({"title": STR, "detail": STR}, ["title", "detail"])}}, ["project_id", "title", "body"])},
+    {"name": "relay_raise_issue", "description": "遇到阻碍、分歧或新提案时建立议题，列出相关成员供用户决定启用。task_ids 只暂停受影响板块；需用户决定时提供至少两个带影响说明的选项。", "inputSchema": schema(PROJECT | {"title": STR, "body": STR, "members": {"type": "array", "items": STR}, "task_ids": {"type": "array", "items": STR}, "options": {"type": "array", "maxItems": 4, "items": schema({"title": STR, "detail": STR}, ["title", "detail"])}}, ["project_id", "title", "body"])},
     {"name": "relay_send_message", "description": "向自己参加的议题群聊发送消息，其他成员可从信箱读取。发消息不等于对方已读或已运行。不要代替用户作决定。", "inputSchema": schema(PROJECT | {"issue_id": STR, "body": STR, "mentions": {"type": "array", "items": STR}}, ["project_id", "issue_id", "body"])},
     {"name": "relay_project_message", "description": "向项目级群聊发送消息：没有议题时也能说明进度、提问或交接；只对当前项目成员可见，项目结束后只读。发消息不等于对方已运行。", "inputSchema": schema(PROJECT | {"body": STR, "mentions": {"type": "array", "items": STR}}, ["project_id", "body"])},
     {"name": "relay_review", "description": "方案监督负责人核验其他成员的待审核板块。提供独立检查依据；不能核验自己的执行结果。分工切换后须从最新项目读取 review_epoch 并随请求提交。", "inputSchema": schema(PROJECT | {"task_id": STR, "approved": {"type": "boolean"}, "evidence": STR, "review_epoch": {"type":"integer","minimum":0}}, ["project_id", "task_id", "approved", "evidence"])},
@@ -42,28 +47,31 @@ TOOLS = [
     {"name": "relay_stage_summary", "description": "汇总负责人提交某个阶段范围的汇总。可用 stage_id（relay_request_summary 返回），也可直接传 issue_id 当场为该议题建立并提交阶段记录——兼任汇总负责人时就该用这种方式，无需先请求。同一议题已有汇总时拒绝，返修后由监督发起新的修订。", "inputSchema": schema(PROJECT | {"stage_id": STR, "issue_id": STR, "body": STR}, ["project_id", "body"])},
     {"name": "relay_stages", "description": "读取项目的阶段汇总记录：全部历史、每条的正文、修订号、状态、对应议题与板块，以及尚未汇总的已解决议题。用于在阶段完成后核对持久记录，而不必读整个项目。", "inputSchema": schema(PROJECT | {"stage_id": STR}, ["project_id"])},
 ]
-READ_ONLY = {"relay_inbox", "relay_rules", "relay_project", "relay_task", "relay_issue", "relay_message", "relay_event", "relay_list", "relay_stages"}
+READ_ONLY = {"relay_inbox", "relay_rules", "relay_project", "relay_task", "relay_issue", "relay_message", "relay_attachments", "relay_event", "relay_list", "relay_stages"}
 for tool in TOOLS:
     tool['annotations']={'readOnlyHint':tool['name'] in READ_ONLY,'destructiveHint':False,'openWorldHint':False}
 ACTIONS = {"relay_report": "report", "relay_raise_issue": "issue_create", "relay_send_message": "message", "relay_project_message": "project_message", "relay_review": "review", "relay_submit_summary": "summary_submit", "relay_request_summary": "summary_request", "relay_stage_summary": "summary_submit", "relay_follow_up_report": "report_submit"}
 # Read-only tools map to their own bridge actions; none of them writes state
 # except recording the member's last-seen timestamp, as relay_inbox already did.
 READS = {"relay_rules": "rules", "relay_project": "read_project", "relay_task": "read_task",
-         "relay_issue": "read_issue", "relay_message": "read_message", "relay_event": "read_event",
+         "relay_issue": "read_issue", "relay_message": "read_message", "relay_attachments": "read_attachments", "relay_event": "read_event",
          "relay_stages": "read_stages",
          "relay_list": "read_list"}
 
 
 class Bridge:
-    def __init__(self, agent, port, data_dir):
+    def __init__(self, agent, port, data_dir, guard):
         self.agent = agent
         self.port = port
         self.data_dir = Path(data_dir)
         self.initialized = False
         self.ready = False
         self.session = "mcp_" + secrets.token_hex(6)
+        self.guard = guard
 
     def request(self, action, args):
+        if not self.guard():
+            raise ValueError("Stage Relay 面板未运行。请先从桌面打开 Stage Relay，再重新加载协作工具。")
         credentials = json.loads((self.data_dir / "bridge-credentials.json").read_text(encoding="utf-8"))
         token = credentials.get(self.agent)
         if not token:
@@ -129,6 +137,8 @@ class Bridge:
             arguments = params.get("arguments", {})
             tool = next((t for t in TOOLS if t["name"] == name), None)
             try:
+                if not self.guard():
+                    raise ValueError("Stage Relay 面板未运行。请先从桌面打开 Stage Relay，再重新加载协作工具。")
                 if not tool or not isinstance(arguments, dict):
                     raise ValueError("工具或参数无效。")
                 spec = tool["inputSchema"]
@@ -161,7 +171,25 @@ def main():
     parser.add_argument("--port", type=int, default=4318)
     parser.add_argument("--data-dir", type=Path, default=Path(__file__).resolve().parent.parent / "data")
     args = parser.parse_args()
-    bridge = Bridge(args.agent, args.port, args.data_dir)
+    path = presence_path(args.data_dir, args.port)
+    instance = active_instance(path)
+    if instance is None:
+        # Hosts may eagerly spawn statically registered stdio tools on login.
+        # Exit before reading credentials, serving tools, or opening a socket.
+        return
+
+    def guard():
+        return active_instance(path) == instance
+
+    def stop_when_panel_closes():
+        while guard():
+            time.sleep(1)
+        # Stdin belongs to the host and can block forever. Only this stateless
+        # bridge exits; the host app and model sessions keep running.
+        os._exit(0)
+
+    threading.Thread(target=stop_when_panel_closes, daemon=True).start()
+    bridge = Bridge(args.agent, args.port, args.data_dir, guard)
     for raw in sys.stdin.buffer:
         if len(raw) > 1024 * 1024:
             response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Request too large"}}

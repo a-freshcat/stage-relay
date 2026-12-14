@@ -1,0 +1,57 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>Stage Relay Private Desktop</title>
+<h2>Stage Relay 私密工单</h2>
+<p>仅在已配对的专用空白项目领取。使用桌面项目的模型，已经发出的工单不会自动重试。</p>
+<button id="run" disabled>领取并发送一张已确认工单</button>
+<p id="status" role="status">正在连接 Antigravity…</p>
+<script>
+'use strict';
+const run=document.querySelector('#run'), status=document.querySelector('#status');
+const waiting=new Map();let i=0;
+function post(msg){window.parent.postMessage({jsonrpc:'2.0',...msg},'*');}
+function call(method,params){
+ return new Promise((yes,no)=>{
+  const id=++i,t=setTimeout(()=>{waiting.delete(id);no(Error('桌面宿主未返回确认。'));},10000);
+  waiting.set(id,m=>{clearTimeout(t);m.error?no(Error('桌面宿主拒绝请求。')):yes(m.result);});
+  post({id,method,params});
+ });
+}
+addEventListener('message',e=>{
+ const m=e.data;
+ if(e.source!==window.parent||!m||m.jsonrpc!=='2.0'||!waiting.has(m.id))return;
+ const done=waiting.get(m.id);waiting.delete(m.id);done(m);
+});
+(async()=>{
+ try{
+  const r=await call('ui/initialize',{protocolVersion:'2026-01-26',appInfo:{name:'Stage Relay Private Desktop',version:'0.1.0'},appCapabilities:{}});
+  if(!Object.hasOwn(r?.hostCapabilities||{},'message'))throw Error('当前面板不能在项目中开会话。');
+  post({method:'ui/notifications/initialized'});
+  const present=()=>call('tools/call',{name:'sr_private_presence',arguments:{}});
+  if(!(await present())?.structuredContent?.connected)throw Error('未配对到本机 SR。');
+  run.disabled=false;status.textContent='已连上本机 SR，等待领取已确认工单。';
+  setInterval(async()=>{try{await present();}catch{}},8000);
+ }catch(e){status.textContent=e.message;}
+})();
+run.onclick=async()=>{
+ run.disabled=true;
+ try{
+  const r=await call('tools/call',{name:'sr_private_take',arguments:{}});
+  if(r?.isError||!r?.structuredContent)throw Error('未配对或无法领取。');
+  const j=r.structuredContent;
+  if(j.pending===false){status.textContent='没有等待领取的工单。';return;}
+  if(!/^[a-f0-9]{32}$/.test(j.ticket)||!/^[a-f0-9]{48}$/.test(j.cap))throw Error('工单校验失败。');
+  let text;
+  if(j.model){
+   if(!/^[A-Za-z0-9][A-Za-z0-9._-]{0,140}$/.test(j.model))throw Error('模型校验失败。');
+   text='SR-DESKTOP-ORDER-V2 '+j.ticket+' '+j.cap;
+  }else{
+   if(typeof j.prompt!=='string')throw Error('工单校验失败。');
+   text='完成以下已批准的独立工单。不要读写文件，不执行命令。只调用 sr_private_result，ticket='+j.ticket+'，cap='+j.cap+'，answer 为结果。\n'+j.prompt;
+  }
+  const res=await call('ui/message',{role:'user',content:[{type:'text',text}],
+    _meta:{'com.google.antigravity/message':{target:'new'}}});
+  if(res?.isError)throw Error('桌面拒绝派发；没有自动重试。');
+  status.textContent='桌面已接收请求。结果会送回 Stage Relay。';
+ }catch(e){status.textContent=e.message+' 不会自动重试。';}
+ finally{run.disabled=false;}
+};
+</script></html>

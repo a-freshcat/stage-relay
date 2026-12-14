@@ -9,13 +9,16 @@ Usage: python qa/resolve_fanout_measure.py [messages]
 
 import json
 import sys
-import tempfile
 from pathlib import Path
+
+from qa_temp import scratch
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
 from relay.domain import Store
 from relay.runtime import Runtime
 
-ROOT = Path(__file__).resolve().parent.parent
 MESSAGES = int(sys.argv[1]) if len(sys.argv) > 1 else 12
 
 
@@ -47,7 +50,11 @@ def drain(runtime, sessions):
 
 
 def main():
-    temp = tempfile.mkdtemp(prefix="resolve-measure-", dir=ROOT / "qa")
+    with scratch("resolve-measure") as temp:
+        measure(temp)
+
+
+def measure(temp):
     store, runtime, project_id, sessions = build(temp)
     drain(runtime, sessions)  # clear the project-creation wakes
 
@@ -92,7 +99,6 @@ def main():
 
     total = sum(len(j) for j in measured.values())
     print(f"\nTOTAL wakes for one plain resolution: {total}")
-    print(f"isolated store: {temp}")
 
 
 if __name__ == "__main__":

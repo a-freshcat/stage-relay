@@ -1,0 +1,1 @@
+{"mcpServers":{"relay":{"command":"node","args":["${PLUGIN_ROOT}/server.cjs"]}}}

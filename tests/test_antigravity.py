@@ -47,6 +47,18 @@ class WorkspaceUri(unittest.TestCase):
 
 
 class ModelConfig(unittest.TestCase):
+    def test_new_order_uses_native_text_items_and_cancels_only_its_own_cascade(self):
+        app = AntigravityServer(1234, 'test', secure=False)
+        with patch.object(app, 'call', return_value={'cascadeId':'own'}) as call:
+            session = app.start('.', 'MODEL_X')
+            self.assertEqual(call.call_args.args[1]['requestedModel'], 'MODEL_X')
+            app.send(session, 'hello', 'MODEL_X')
+            call.assert_called_with('SendUserCascadeMessage', {
+                'cascadeId':'own', 'items':[{'text':'hello'}],
+                'cascadeConfig':{'plannerConfig':{'planModel':'MODEL_X'}}})
+            app.cancel(session)
+            call.assert_called_with('CancelCascadeInvocation', {'cascadeId':'own'})
+
     def test_the_model_sits_under_planner_config(self):
         """One level up is silently ignored by the app, so the nesting is the contract."""
         self.assertEqual(AntigravityServer.config("MODEL_X"), {"plannerConfig": {"planModel": "MODEL_X"}})
@@ -77,9 +89,14 @@ class DiscoveryDecoding(unittest.TestCase):
         # First call lists processes, second lists the listening ports of each.
         responses = iter([done, subprocess.CompletedProcess(args=[], returncode=0,
                                                            stdout="59079\r\n", stderr="")])
-        with patch("subprocess.run", side_effect=lambda *a, **k: next(responses)):
+        with (patch.object(subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True),
+              patch("subprocess.run", side_effect=lambda *a, **k: next(responses)) as launch):
             ports = antigravity.antigravity_ports()
         self.assertEqual(ports, [59079], "中文命令行不应让发现流程返回空")
+        self.assertEqual(launch.call_count, 2)
+        for call in launch.call_args_list:
+            self.assertIn("-NonInteractive", call.args[0])
+            self.assertEqual(call.kwargs["creationflags"], 0x08000000)
 
     def test_a_failed_lookup_is_reported_not_silently_empty(self):
         from relay import antigravity

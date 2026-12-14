@@ -26,6 +26,7 @@ import time
 from .antigravity import AntigravityServer, antigravity_ports, cascades, locate, read_csrf_token
 from .antigravity_worker import run_job
 from .domain import Invalid
+from .runtime import Runtime
 
 TICK = 3.0
 # A cascade may only be treated as a binding target when the app reports one of
@@ -54,7 +55,7 @@ class AntigravityLoop(threading.Thread):
         self.port = port
         self.model = model
         self.stop_flag = threading.Event()
-        self.state = {"online": False, "cascades": 0, "delivered": 0, "timeouts": 0,
+        self.state = {"running": None, "online": False, "cascades": 0, "delivered": 0, "timeouts": 0,
                       "last_error": None, "last_tick": None, "reason": "尚未启动"}
         self._reported = {}
         self._busy = set()
@@ -100,6 +101,7 @@ class AntigravityLoop(threading.Thread):
         found = antigravity_ports()
         from . import antigravity as _antigravity
         failure = _antigravity.discovery_failure()
+        self.state['running'] = None if failure else bool(found)
         if failure:
             # The lookup itself broke (permissions, a decode error, bad JSON). That
             # is a different fact from "the app is not running", and reporting both
@@ -116,9 +118,9 @@ class AntigravityLoop(threading.Thread):
             # A successful look that found nothing: either no language server, or
             # one whose profile is not ours.
             self._discovery_reason = (
-                "查询成功，但没有找到使用该 profile 的 Antigravity 语言服务器"
+                "没有找到 Antigravity 后台服务，请打开应用或等待启动完成。"
                 if not found else
-                f"找到语言服务器监听端口 {found}，但都不提供可用的 CSRF 页面")
+                f"Antigravity 已打开，桌面协作接口尚未连接。当前版本未提供可用的旧版连接（端口 {found}）。")
             raise Invalid(self._discovery_reason)
         self._discovery_reason = None
         self.port = port
@@ -170,7 +172,8 @@ class AntigravityLoop(threading.Thread):
             running = cascade["id"] in self._busy or cascade["status"] != IDLE
             sessions.append({"id": cascade["id"],
                              "status": "running" if running else "idle",
-                             "workspace": cascade["workspace"], "app": "antigravity"})
+                             "workspace": cascade["workspace"], "app": "antigravity",
+                             "title": cascade.get("title"), "updated": cascade.get("modified")})
         # Always poll, even with nothing to advertise: the empty catalogue is what
         # tells the Runtime this host is alive and has no bindable session.
         return self.panel.runtime.poll("antigravity", {
@@ -190,7 +193,7 @@ class AntigravityLoop(threading.Thread):
             self.state.update(online=False, reason=detail)
             self.state["last_error"] = detail
             return
-        self.state.update(online=True, cascades=len(hosted), reason="已连接原生应用")
+        self.state.update(running=True, online=True, cascades=len(hosted), reason="已连接原生应用")
         self.state["last_error"] = None
 
         leased = self.advertise(hosted)
@@ -228,7 +231,8 @@ class AntigravityLoop(threading.Thread):
             return "项目已暂停"
         if project.get("closed"):
             return "项目已结束"
-        bindings = {b["agent"]: b for b in self.panel.runtime.snapshot()["bindings"]
+        runtime = self.panel.runtime.snapshot()
+        bindings = {b["agent"]: b for b in runtime["bindings"]
                     if b["project"] == job.get("project")}
         bound = bindings.get("antigravity")
         if not bound or bound["session"] != cascade_id:
@@ -236,16 +240,19 @@ class AntigravityLoop(threading.Thread):
         if bound.get("generation") is not None and job.get("generation") is not None \
                 and bound["generation"] != job["generation"]:
             return "绑定轮次已变更，原租约不再有效"
-        return self.model_refusal(cascade_id, project)
+        pinned = project.get("discussion_workspaces", {}).get("antigravity")
+        if pinned:
+            host = next((h for h in runtime.get("hosts", []) if h["agent"] == "antigravity" and h["online"]), {})
+            if not Runtime._advertised_workspace(host.get("sessions", []), cascade_id, pinned):
+                return "Antigravity 当前未报告确认的讨论工作区，已停止派发"
+        selected = (job.get("model_selection") or {}).get("model")
+        return self.model_refusal(cascade_id, project, selected)
 
-    def model_refusal(self, cascade_id, project=None):
+    def model_refusal(self, cascade_id, project=None, selected=None):
         """Refuse to dispatch on a model the user has ruled out.
 
-        The panel cannot choose a session's model: it is a property of the cascade
-        the user opened. So a restriction has to be enforced as a precondition —
-        read the model the app itself recorded for this session and decline the
-        dispatch if it is not allowed. Sending anyway would spend the quota the
-        user explicitly asked to protect.
+        Check the explicit per-project choice, or the model the application
+        recorded for the session when there is no explicit choice.
 
         `project` is threaded through explicitly rather than stashed on the
         instance: several `_deliver` threads can be running at once, and a shared
@@ -258,7 +265,7 @@ class AntigravityLoop(threading.Thread):
             return ("模型限制与本次收窄条件没有交集，没有任何模型被允许，已拒绝派发")
         if not allowed:
             return None
-        used = self.session_model(cascade_id)
+        used = selected or self.session_model(cascade_id)
         if not used:
             return "会话尚未记录所用模型，无法确认是否符合用户的模型限制"
         if used not in allowed:
@@ -313,12 +320,18 @@ class AntigravityLoop(threading.Thread):
 
         try:
             app = self.connect()
+            selected = (job.get("model_selection") or {}).get("model")
+            if selected and not any(entry["model"] == selected for entry in app.models()):
+                error = "项目选择的模型已不在 Antigravity 原生模型目录中。"
+                self.panel.runtime.receipt("antigravity", {"id": job["id"], "status": "failed", "detail": error})
+                release = True
+                return
             reported = self._reported.setdefault(cascade_id, {})
             steps_before = app.steps(cascade_id)
             for index, step in enumerate(steps_before):
                 reported.setdefault(index, step.get("status"))
             outcome = run_job(app, self.panel.runtime, "antigravity", cascade_id, job,
-                              self.model or self.session_model(cascade_id),
+                              selected or self.model or self.session_model(cascade_id),
                               reported, guard=self.guard, steps_before=len(steps_before),
                               on_accepted=mark_accepted)
             result = (outcome or {}).get("outcome")

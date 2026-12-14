@@ -19,6 +19,8 @@ from pathlib import Path
 DATA_DIR_ENV = "STAGE_RELAY_DATA"
 DATABASE_NAME = "workspace.sqlite3"
 
+from .live import LIVE_DIR_NAME, live_data_dir, is_authoritative  # noqa: E402
+
 
 def application_dir() -> Path:
     """Directory holding the executable, or the repository for source runs."""
@@ -44,11 +46,32 @@ def release_root(app_dir: Path | None = None) -> Path | None:
 
 
 def store_candidates(app_dir: Path | None = None) -> list[Path]:
-    """Every data directory this installation could reasonably be using."""
+    """Every data directory this installation could reasonably be using.
+
+    `data-live` is listed first because it is the only one that is not build
+    output; the rest stay so an installation that has not migrated yet keeps
+    finding its store exactly where it left it.
+
+    A packaged build needs one extra entry. `application_dir()` returns the
+    executable's own folder, so for `release/<version>/Stage Relay` the first
+    candidate becomes `release/<version>/Stage Relay/data-live` -- a location that
+    does not exist and never will. The repository's live store is the release
+    tree's *parent*, so that is added too. Without it, double-clicking the exe
+    resolved to an old build's store and then refused to open because the running
+    panel served a different directory; measured on this checkout, the packaged
+    app picked `release/StageRelay-0.3.1-codex-dsh/Stage Relay/data` instead of
+    `data-live`.
+
+    For a source run the added path is identical to the first candidate and is
+    dropped by the dedupe below, so this is a no-op there.
+    """
     app = app_dir or application_dir()
-    candidates = [app / "data"]
+    candidates = [live_data_dir(app), app / "data"]
     root = release_root(app)
     if root:
+        # Only meaningful when the release tree sits inside the repository; the
+        # extra path is a candidate, not an assumption, and scoring still decides.
+        candidates.append(root.parent / LIVE_DIR_NAME)
         for version in sorted(root.glob("StageRelay-*")):
             candidates.append(version / "Stage Relay" / "data")
     seen: dict[Path, None] = {}
@@ -60,7 +83,12 @@ def store_candidates(app_dir: Path | None = None) -> list[Path]:
 def summarize(directory: Path) -> dict:
     """What a candidate directory actually holds, without trusting mtime alone."""
     database = directory / DATABASE_NAME
-    info = {"path": directory, "exists": database.is_file(), "projects": 0, "real_projects": 0, "mtime": 0.0}
+    info = {"path": directory, "exists": database.is_file(), "projects": 0,
+            "real_projects": 0, "mtime": 0.0,
+            "live": directory.name == LIVE_DIR_NAME,
+            # A copied-but-not-switched directory is a snapshot. It must not win,
+            # or every event written after the copy would be silently lost.
+            "authoritative": directory.name == LIVE_DIR_NAME and is_authoritative(directory)}
     if not info["exists"]:
         return info
     info["mtime"] = database.stat().st_mtime
@@ -79,7 +107,31 @@ def summarize(directory: Path) -> dict:
 
 
 def _score(info: dict) -> tuple:
-    return (1 if info["real_projects"] else 0, info["real_projects"], info["projects"], info["mtime"])
+    """Order candidates, with a switched-to `data-live/` pinned above everything.
+
+    Counting projects was the wrong way to choose once a migration has happened.
+    A switched store is not one candidate among many -- it *is* the store, and the
+    counts in the old one are history that will drift below it as projects are
+    archived. Measured counter-example: after deleting a QA project, `data-live`
+    held 1 real project, the old store still held 3, and the panel would have
+    reloaded the old directory -- silently reverting the migration.
+
+    So the ordering is:
+
+    * an **authoritative** `data-live/` wins outright, whatever is elsewhere;
+    * a `data-live/` that was only copied into is a **pending snapshot** and is
+      demoted below every settled candidate, so nothing written after the copy can
+      be lost;
+    * everything else is compared by real work, then project count, then mtime.
+    """
+    if info.get("authoritative"):
+        return (3,)
+    pending = bool(info.get("live"))
+    return (0 if pending else 1,
+            1 if info["real_projects"] else 0,
+            info["real_projects"],
+            info["projects"],
+            info["mtime"])
 
 
 def default_data_dir(app_dir: Path | None = None) -> Path:

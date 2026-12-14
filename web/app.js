@@ -35,13 +35,17 @@ const apps = {codex:{name:'Codex',icon:'/assets/codex.ico'},dsh:{name:'DeepSeek 
 const statuses = {todo:['待派发',''],queued:['等待应用领取','blue'],running:['进行中','green'],blocked:['受议题影响','amber'],review:['待核验','blue'],done:['已验收','green'],cancelled:['已撤销','']};
 let state;
 const query = new URLSearchParams(location.search);
+const globalPages = ['members', 'private'];
+const initialPage = query.get('page') || (!query.has('project') && !query.has('chat') && !query.has('issue')
+  ? localStorage.getItem('relay.globalPage') : null);
 const ui = {
-  page:['overview','members','issues','deliveries','settings'].includes(query.get('page')) ? query.get('page') : 'overview', project:query.get('project') || localStorage.getItem('relay.project'),
+  page:['overview','issues','deliveries','settings',...globalPages].includes(initialPage) ? initialPage : 'overview', project:query.get('project') || localStorage.getItem('relay.project'),
   issue:query.get('issue') || localStorage.getItem('relay.issue') || null,
   chatMode:query.get('mode') || localStorage.getItem('relay.chatMode') || 'issue',
   chat:query.get('chat') === 'popout' || localStorage.getItem('relay.chat') === '1', standalone:query.get('chat') === 'popout',
   choices:{}, drafts:{}, files:{}, cleanupPlan:null, offline:false, polling:false, submitting:false, composing:false, pendingRender:false, execOpen:false,
 };
+const isGlobalPage = () => !ui.standalone && globalPages.includes(ui.page);
 const current = () => state?.projects.find(p => p.id === ui.project) || state?.projects.find(p => !p.demo) || state?.projects[0];
 const member = id => state.agents.find(a => a.id === id);
 const name = id => id === 'user' ? '我' : (member(id)?.name || id);
@@ -80,11 +84,13 @@ async function request(path, options) {
   return body;
 }
 async function mutate(action, args = {}) {
-  const body = await request('/api/action', {method:'POST',headers:{'Content-Type':'application/json','X-Relay-Client':'panel'},body:JSON.stringify({action,args:{project_id:current()?.id,...args}})});
+  const body = await request('/api/action', {method:'POST',headers:{'Content-Type':'application/json','X-Relay-Client':'panel'},body:JSON.stringify({action,args:{project_id:isGlobalPage() ? undefined : current()?.id,...args}})});
   const runtime = state?.runtime;
   const codexNative = state?.codexNative;
   const appVersion = state?.app_version;
+  const privateDesks = state?.private_desks;
   state = body.state;
+  state.private_desks = privateDesks;
   state.app_version = appVersion;
   state.runtime = runtime;
   state.codexNative = codexNative;
@@ -125,6 +131,16 @@ function nativeInfo(p,a) {
   const binding=state.runtime?.bindings?.find(b=>b.project===p.id && b.agent===a.id);
   const host=state.runtime?.hosts?.find(h=>h.agent===a.id);
   const session=(host?.sessions || []).find(s=>s.id===binding?.session);
+  const waitingForDshReload = a.app==='dsh' && binding && host?.online &&
+    host.project_model_selection !== true && p.models?.[a.id] && !p.closed;
+  const reloadNotice = waitingForDshReload
+    ? '<p class="native-error">当前 DSH 插件不支持项目指定模型。请退出并重新打开 DSH，待新插件上线后面板会处理已排队的消息。</p>'
+    : '';
+  const resumeNotice = a.app==='dsh' && binding && host?.online && !session && !p.closed && !p.paused
+    ? (host.resume_errors?.[binding.session] || (host.bound_session_resume
+      ? 'DSH 在线，原对话未加载。有待派发消息时会尝试恢复此对话。'
+      : 'DSH 在线，原对话未加载。请在 DSH 中打开已绑定的对话。'))
+    : '';
   const lastEnd=state.runtime?.activity?.find(e=>e.agent===a.id && e.session===binding?.session && e.type==='turn/end');
   const fault=lastEnd?.data?.reason?.kind==='error' && session?.status!=='running' ? lastEnd.data.reason.error : null;
   const otherRunning=(host?.sessions || []).filter(s=>s.id!==binding?.session && s.status==='running' && s.workspace && p.workspace && s.workspace.toLowerCase()===p.workspace.toLowerCase()) || [];
@@ -140,8 +156,8 @@ function nativeInfo(p,a) {
     ? `<p>线程：<code>${esc(binding?.session || '未绑定')}</code></p><p>冲突来源：本面板的后台 Codex 与该 thread 的现有写入者（通常是桌面端会话）互相争用。</p><p>持有者：<strong>未知</strong> —— Codex app-server 协议不返回持有者标识，无法从面板侧确认是哪一方；本面板已将自己这一侧列为可释放对象。</p><p>可执行：先「断开本面板 Codex 连接」停止争用，再「使用独立审核会话」新建不与他人共用的会话。</p>`
     : '';
   const modelLabel=a.app==='codex' ? '原生配置模型：' : '原生模型：';
-  const boundLine=binding ? `<div class="bound-session"><span class="small muted">绑定会话</span><code>${esc(binding.session)}</code>${badge(`轮次 ${binding.generation || 1}`)}${session ? badge(session.status === 'running' ? '执行中' : '空闲', session.status === 'running' ? 'green' : '') : badge('会话未在线', 'amber')}</div>` : '<div class="bound-session small muted">尚未绑定执行会话</div>';
-  return `${boundLine}<span class="small muted">${a.app==='antigravity' ? (session ? (!host?.online ? '原生应用离线 · ' : '')+'已绑定既有会话 · 自动派发已启用 · 不支持新建会话' : '原生应用已连接 · 请绑定应用内已有会话（不支持新建）') : session ? (!host.online ? '原应用离线 · ' : '')+modelLabel+esc(session.model || '尚未确认')+(session.nextModel ? ' · 下次执行：'+esc(session.nextModel) : '') : host?.online ? '原生连接已就绪，请创建或绑定工作会话' : '原生会话未连接'}</span>${a.app==='codex' ? `<span class="small muted">独立 Codex 原生后台会话</span>${!codex?.connected || connectionError ? btn('native-connect',connecting ? '正在连接…' : '连接 / 重试 Codex','','ghost',`data-agent="${a.id}" ${connecting ? 'disabled' : ''}`) : ''}${connectionError?.includes('重新授权') ? btn('connect','更新接入配置','','ghost',`data-agent="${a.id}"`) : ''}${connecting ? '<span class="small muted">后台正在连接，其他操作可继续。</span>' : ''}${problem ? `<span class="native-error">${esc(problem)}</span><details><summary>技术详情</summary>${writerDetail}<pre>${esc(connectionError)}</pre></details>` : ''}${connectionError && /active writer/i.test(connectionError) ? btn('native-release','断开本面板 Codex 连接','','ghost',`data-agent="${a.id}"`) : ''}${(codex?.approvals || []).map(r=>btn('native-approval','原生会话需要你确认','','',`data-agent="${a.id}" data-request="${esc(r.key)}"`)).join('')}` : ''}${codex?.unavailable?.[binding?.session] ? btn('independent-native','使用独立审核会话','','ghost',`data-agent="${a.id}"`) : ''}${fault ? `<details class="small muted"><summary>上次执行记录 · ${esc(datetime(lastEnd.created || lastEnd.at || ''))}</summary><p>${/usage limit/i.test(fault.message || '') ? '上次执行遇到用量限制；这不是连接故障，当前额度需由原应用确认。' : '此前一次执行未完成，记录供排查参考。'}</p><pre>${esc(fault.message || '请在原应用查看记录')}</pre></details>` : ''}${a.app==='dsh' && binding && otherRunning.length ? `<span class="small muted">另有 ${otherRunning.length} 个同工作区会话正在运行但未绑定本职责；面板只向已绑定会话 ${esc(binding.session)} 派发。</span>` : ''}${binding ? `<div class="row">${['dsh','codex'].includes(a.app) ? btn('native-model','选择模型','','ghost',`data-agent="${a.id}"`) : ''}${btn('native-activity','原生活动','','ghost',`data-agent="${a.id}"`)}</div>` : ''}`;
+  const boundLine=binding ? `<div class="bound-session"><span class="small muted">绑定会话</span><strong>${esc(session ? sessionTitle(session) : '已绑定的原生会话')}</strong>${badge(`轮次 ${binding.generation || 1}`)}${session ? badge(session.status === 'running' ? '执行中' : '空闲', session.status === 'running' ? 'green' : '') : badge('会话未在线', 'amber')}<details><summary>会话 ID</summary><code>${esc(binding.session)}</code></details></div>` : '<div class="bound-session small muted">尚未绑定执行会话</div>';
+  return `${boundLine}${reloadNotice}${resumeNotice?`<p class="small muted">${esc(resumeNotice)}</p>`:''}<span class="small muted">${a.app==='antigravity' ? (session ? (!host?.online ? '原生应用离线 · ' : '')+'已绑定既有会话 · 自动派发已启用 · 不支持新建会话' : '原生应用已连接 · 请绑定应用内已有会话（不支持新建）') : session ? (!host.online ? '原应用离线 · ' : '')+modelLabel+esc(session.model || '尚未确认')+(session.nextModel ? ' · 下次执行：'+esc(session.nextModel) : '') : host?.online ? '原生连接已就绪，请创建或绑定工作会话' : '原生会话未连接'}</span>${a.app==='codex' ? `<span class="small muted">独立 Codex 原生后台会话</span>${!codex?.connected || connectionError ? btn('native-connect',connecting ? '正在连接…' : '连接 / 重试 Codex','','ghost',`data-agent="${a.id}" ${connecting ? 'disabled' : ''}`) : ''}${connectionError?.includes('重新授权') ? btn('connect','更新接入配置','','ghost',`data-agent="${a.id}"`) : ''}${connecting ? '<span class="small muted">后台正在连接，其他操作可继续。</span>' : ''}${problem ? `<span class="native-error">${esc(problem)}</span><details><summary>技术详情</summary>${writerDetail}<pre>${esc(connectionError)}</pre></details>` : ''}${connectionError && /active writer/i.test(connectionError) ? btn('native-release','断开本面板 Codex 连接','','ghost',`data-agent="${a.id}"`) : ''}${(codex?.approvals || []).map(r=>btn('native-approval','原生会话需要你确认','','',`data-agent="${a.id}" data-request="${esc(r.key)}"`)).join('')}` : ''}${codex?.unavailable?.[binding?.session] ? btn('independent-native','使用独立审核会话','','ghost',`data-agent="${a.id}"`) : ''}${fault ? `<details class="small muted"><summary>上次执行记录 · ${esc(datetime(lastEnd.created || lastEnd.at || ''))}</summary><p>${/usage limit/i.test(fault.message || '') ? '上次执行遇到用量限制；这不是连接故障，当前额度需由原应用确认。' : '此前一次执行未完成，记录供排查参考。'}</p><pre>${esc(fault.message || '请在原应用查看记录')}</pre></details>` : ''}${a.app==='dsh' && binding && otherRunning.length ? `<span class="small muted">另有 ${otherRunning.length} 个同工作区会话正在运行但未绑定本职责；面板只向已绑定会话 ${esc(binding.session)} 派发。</span>` : ''}${!p.demo && !p.closed ? `<div class="row wrap">${btn('native-model',p.models?.[a.id] ? '更改项目模型' : '选择模型','', 'model-button',`data-agent="${a.id}"`)}${binding?btn('native-activity','原生活动','','ghost',`data-agent="${a.id}"`):''}</div>` : ''}${p.models?.[a.id]?`<span class="small">项目指定模型：${esc(p.models[a.id].model)}</span>`:''}`;
 }
 async function releaseNativeCodex(agentId) {
   openModal('断开本面板的 Codex 连接',`<p class="modal-lead">只释放面板自己持有的后台 Codex 连接，用来停止与桌面端争用同一个 thread。不会删除会话、不会改接入配置、不会关闭桌面端 Codex，也不动任何锁文件。断开后可随时重连。</p>${formActions('断开本面板连接')}`,async()=>{
@@ -155,8 +171,16 @@ function independentNative(agentId) {
     closeModal();toast('正在准备独立会话，任务暂停状态保持不变。');
   });
 }
+function showConnections() {
+  if (ui.page === 'members') return;
+  ui.page = 'members';
+  render();
+  if ($('.canvas')) $('.canvas').scrollTop = 0;
+}
+
 async function connectNativeCodex(agentId) {
   if(!member(agentId)?.setup?.configured) return connect(agentId);
+  showConnections();
   openModal('连接本机 Codex 原生 Agent',`<p class="modal-lead">使用已安装的 Codex 自带原生 harness，在后台建立独立工作会话，沿用本机配置、登录和可用插件。它与当前桌面对话分别保存。原生权限请求会在面板中交给你确认。</p>${formActions('连接原生 Codex')}`,async()=>{
     await request('/api/native/codex/connect',{method:'POST',headers:{'Content-Type':'application/json','X-Relay-Client':'panel'},body:JSON.stringify({agent_id:agentId})});closeModal();state=await request('/api/state');render();toast('已在后台尝试连接，面板仍可继续使用。');
   });
@@ -172,18 +196,18 @@ function nativeApproval(agentId,key) {
   fields+=properties.map(([name,s],i)=>field(s.title || name,s.enum ? `<select class="input" name="content_${i}">${s.enum.map((v,n)=>`<option value="${n}">${esc(s.enumNames?.[n] || v)}</option>`).join('')}</select>` : s.type==='boolean' ? `<select class="input" name="content_${i}"><option value="false">否</option><option value="true">是</option></select>` : input('content_'+i,s.description || '', '',p.requestedSchema.required?.includes(name) ? 'required' : ''))).join('');
   const details=p.command || (p.permissions ? JSON.stringify(p.permissions,null,2) : '');
   const url=p.mode==='url' && /^https?:\/\//.test(p.url || '') ? `<a href="${esc(p.url)}" target="_blank" rel="noreferrer">打开原生请求的授权页面</a>` : '';
-  openModal('Codex 原生会话请求',`<p class="modal-lead">${esc(p.reason || p.message || p.description || '请确认本次原生操作。')}</p>${details ? `<pre class="deliverable-evidence">${esc(details)}</pre>` : ''}${url}${fields}<p class="small muted">来自 ${esc(name(agentId))} 的原生会话；面板不会自动批准。</p>${btn('native-decline','拒绝','','ghost',`data-agent="${agentId}" data-request="${esc(key)}"`)}${formActions(questions.length ? '提交回答' : '允许本次请求')}`,async form=>{
+  openModal('Codex 原生会话请求',`<p class="modal-lead">${esc(p.reason || p.message || p.description || '请确认本次原生操作。')}</p>${details ? `<pre class="deliverable-evidence">${esc(details)}</pre>` : ''}${url}${fields}<p class="small muted">来自 ${esc(name(agentId))} 的原生会话；面板不会自动批准。</p>${formActions(questions.length ? '提交回答' : '允许本次请求',btn('native-decline','拒绝','','ghost',`data-agent="${agentId}" data-request="${esc(key)}"`))}`,async form=>{
     const values=new FormData(form);
     const answers=Object.fromEntries(questions.map((q,i)=>[q.id,values.get('answer_'+i)]));
     const content=Object.fromEntries(properties.map(([key,s],i)=>{const v=values.get('content_'+i);return [key,s.enum ? s.enum[Number(v)] : s.type==='boolean' ? v==='true' : ['number','integer'].includes(s.type) ? Number(v) : v];}));
     await nativeRespond(agentId,key,{decision:'accept',answers,content});
-  });
+  },true);
 }
 async function nativeRespond(agentId,key,answer) {
   await request('/api/native/codex/respond',{method:'POST',headers:{'Content-Type':'application/json','X-Relay-Client':'panel'},body:JSON.stringify({agent_id:agentId,request_key:key,answer})});closeModal();state=await request('/api/state');render();toast('已将你的决定交回原生会话。');
 }
-async function nativeCommand(agentId,operation,selection) {
-  const job=await request('/api/runtime/model',{method:'POST',headers:{'Content-Type':'application/json','X-Relay-Client':'panel'},body:JSON.stringify({project_id:current().id,agent_id:agentId,operation,selection})});
+async function nativeCommand(agentId,operation,selection,projectId=current().id) {
+  const job=await request('/api/runtime/model',{method:'POST',headers:{'Content-Type':'application/json','X-Relay-Client':'panel'},body:JSON.stringify({project_id:projectId,agent_id:agentId,operation,selection})});
   for(let i=0;i<35;i++) {
     await new Promise(resolve=>setTimeout(resolve,800));
     const next=await request('/api/state');state=next;
@@ -194,35 +218,44 @@ async function nativeCommand(agentId,operation,selection) {
   }
   throw new Error('等待原应用回执超时，请在原生活动中查看结果。不会自动重复发送。');
 }
-function effortField(models,index) {
-  const model=models[Number(index)];
-  if(!model?.efforts?.length) return '';
-  return `<label class="field-label" for="native-effort">思考深度</label><select class="input" id="native-effort" name="native_effort">${model.efforts.map(e=>`<option value="${esc(e)}"${e===model.effortDefault?' selected':''}>${esc(e)}${e===model.effortDefault?'（默认）':''}</option>`).join('')}</select>`;
-}
 async function chooseNativeModel(agentId) {
-  toast('正在从原应用读取可用模型…');
-  const result=await nativeCommand(agentId,'model-catalog');
-  if(!result?.models?.length) throw new Error('原应用没有返回可用模型。');
-  const models=result.models;
-  // An effort list comes from the same route info the app validates a request
-  // against, so only supported depths appear; a route without reasoning support
-  // shows no selector rather than a choice that would be refused later.
-  openModal('选择原生会话使用的模型',`<p class="modal-lead">模型列表来自原应用。只更改此绑定会话的模型与思考深度；应用的全局默认设置保留。正在执行时会等待会话空闲。</p><select class="input" name="native_model">${models.map((m,index)=>`<option value="${index}">${esc(m.label)} · ${esc(m.model)}</option>`).join('')}</select><div id="native-effort-slot">${effortField(models,0)}</div>${formActions('设置此会话模型')}`,async form=>{
-    const selected=models[Number(new FormData(form).get('native_model'))];
-    if(!selected) throw new Error('请选择模型');
-    const effort=new FormData(form).get('native_effort');
-    const payload=effort ? {...selected,reasoningEffort:effort} : selected;
-    await nativeCommand(agentId,'model-select',payload);closeModal();render();toast('原应用已确认：下次请求使用 '+selected.model+(effort?' · 深度 '+effort:''));
+  const project = current();
+  openModelForm(name(agentId) + ' · 项目模型', '<p class="modal-lead">设置此成员接到本项目下一次派发时使用的模型。</p>', '保存模型', () => [agentId], project.models, async (_, models) => {
+    await mutate('project_model_set',{project_id:project.id,agent_id:agentId,selection:models[agentId] || null});
+    closeModal(); toast('项目模型已保存。');
   });
-  const modelSelect=document.querySelector('.modal select[name="native_model"]');
-  const slot=document.getElementById('native-effort-slot');
-  if(modelSelect && slot) modelSelect.addEventListener('change',()=>{slot.innerHTML=effortField(models,modelSelect.value);});
+}
+function generatedImages(projectId, agentId) {
+  const images = (state.runtime?.images || []).filter(e=>e.project===projectId && (!agentId || e.agent===agentId));
+  if (!images.length) return '';
+  return `<section class="native-image-gallery"><h3>生成的图片</h3>${images.map(e=>{
+    const url = '/api/native/codex/image?' + new URLSearchParams({project:projectId,agent:e.agent,session:e.session,seq:e.seq,index:e.index});
+    const filename = e.name;
+    return `<figure><a href="${esc(url)}" target="_blank" rel="noopener"><img loading="lazy" src="${esc(url)}" alt="${esc(filename)}"></a><figcaption>${esc(filename)} · <a href="${esc(url)}" target="_blank" rel="noopener">打开原图</a></figcaption></figure>`;
+  }).join('')}</section>`;
 }
 function nativeActivity(agentId) {
   const binding=state.runtime?.bindings?.find(b=>b.project===current().id && b.agent===agentId);
   const events=state.runtime?.activity?.filter(e=>e.agent===agentId && e.session===binding?.session) || [];
   const jobs=state.runtime?.jobs?.filter(j=>j.project===current().id && j.agent===agentId) || [];
-  openModal('原生 Agent 执行记录',`<p class="modal-lead">本项目的执行会话：<code>${esc(binding?.session || '未绑定')}</code>${binding?.generation ? `（绑定轮次 ${binding.generation}）` : ''}。这是面板实际派发的原生会话，可能不是你当前正在看的那个窗口；送达回执只表示原应用收到任务，工具活动和交付依据来自实际执行。</p><div class="native-events">${events.map(e=>`<article><strong>${esc(e.type)}</strong><time>${esc(date(e.created))}</time><pre>${esc(e.data?.name || e.data?.model || e.data?.text || JSON.stringify(e.data || {}))}</pre></article>`).join('') || '<p>尚未收到原生活动。</p>'}<h3>任务与控制回执</h3>${jobs.map(j=>`<article><strong>${esc(j.detail.kind)} · ${esc(j.status)}</strong><pre>${esc(j.detail.receipt || '等待原应用确认')}</pre></article>`).join('')}</div>`);
+  openModal('原生 Agent 执行记录',`<p class="modal-lead">本项目的执行会话：<code>${esc(binding?.session || '未绑定')}</code>${binding?.generation ? `（绑定轮次 ${binding.generation}）` : ''}。这是面板实际派发的原生会话，可能不是你当前正在看的那个窗口；送达回执只表示原应用收到任务，工具活动和交付依据来自实际执行。</p>${generatedImages(current().id,agentId)}<div class="native-events">${events.map(e=>`<article><strong>${esc(e.type)}</strong><time>${esc(date(e.created))}</time><pre>${esc(e.data?.name || e.data?.model || e.data?.text || JSON.stringify(e.data || {}))}</pre></article>`).join('') || '<p>尚未收到原生活动。</p>'}<h3>任务与控制回执</h3>${jobs.map(j=>`<article><strong>${esc(j.detail.kind)} · ${esc(j.status)}</strong><pre>${esc(j.detail.receipt || '等待原应用确认')}</pre></article>`).join('')}</div>`);
+}
+function sessionTitle(s) {
+  const title = typeof s?.title === 'string' ? s.title.trim() : '';
+  return title && title !== s.id && !/^session-[0-9a-f-]{32,}$/i.test(title) ? title : '未命名会话';
+}
+const workspaceKey = path => String(path || '').replace(/\\/g,'/').replace(/\/+$/,'').toLowerCase();
+function sessionPicker(agentId, sessions, bound, canCreate) {
+  const ordered = [...sessions].sort((a,b) => Number(b.id===bound)-Number(a.id===bound));
+  const options = ordered.map((s,index) => {
+    const occupied = state.runtime?.bindings?.some(b=>b.session===s.id && (b.project!==current().id || b.agent!==agentId));
+    const running = s.status==='running' || (s.status?.startsWith('CASCADE_RUN_STATUS_') && s.status!=='CASCADE_RUN_STATUS_IDLE');
+    const updated = s.updated || s.modified;
+    return `<div class="session-option"><label><input type="radio" name="native_session" value="${esc(s.id)}" required ${s.id===bound?'checked':''} ${occupied?'disabled':''}><span><strong>${esc(sessionTitle(s))}</strong><small>${[s.id===bound?'当前绑定':occupied?'已绑定其他职责':running?'运行中':'空闲', s.model, updated && datetime(updated), sessionTitle(s)==='未命名会话'?'会话 '+(index+1):''].filter(Boolean).map(esc).join(' · ')}</small>${s.workspace?`<small class="session-path" title="${esc(s.workspace)}">${esc(s.workspace)}</small>`:''}</span></label><details><summary>会话 ID</summary><code>${esc(s.id)}</code></details></div>`;
+  }).join('');
+  return (options ? `<fieldset class="session-picker"><legend>可绑定的对话</legend>${options}</fieldset>` : '<p class="muted">此工作区还没有可绑定的会话。</p>')
+    + (canCreate && !bound ? btn('create-native','创建此项目的原生工作会话','plus','',`data-agent="${esc(agentId)}"`) : '')
+    + (ordered.some(s => !state.runtime?.bindings?.some(b=>b.session===s.id && (b.project!==current().id || b.agent!==agentId))) ? formActions('确认绑定') : '');
 }
 function bindNative(agentId) {
   const app = member(agentId)?.app;
@@ -230,10 +263,11 @@ function bindNative(agentId) {
   if(app === 'antigravity') return bindAntigravity(agentId);
   const host=state.runtime?.hosts?.find(h=>h.agent===agentId);
   if(!host?.online) return toast('原生连接尚未就绪。请先授权接入原应用，并让应用加载原生连接插件。',true);
-  const sessions=host.sessions;
-  const bound=state.runtime?.bindings?.find(b=>b.project===current().id && b.agent===agentId)?.session;
-  openModal('绑定原生 Agent 会话',`<p class="modal-lead">请选择该项目对应的原生会话。会话工作区必须与项目一致；模型与插件由原生 harness 提供。已绑定的会话会收到面板派发；其他同工作区窗口仍可各自运行。</p><select class="input" name="native_session">${sessions.map(s=>`<option value="${esc(s.id)}" ${s.id===bound ? 'selected' : ''}>${s.id===bound ? '[本项目已绑定] ' : ''}${s.status==='running' ? '[运行中] ' : ''}${esc(s.title)} · ${esc(s.id)} · ${esc(s.model || '模型未确认')} · ${esc(s.workspace)}</option>`).join('')}</select>${btn('create-native','创建此项目的原生工作会话','plus','',`data-agent="${agentId}"`)}${formActions('确认绑定')}`,async form=>{
-    await request('/api/runtime/bind',{method:'POST',headers:{'Content-Type':'application/json','X-Relay-Client':'panel'},body:JSON.stringify({project_id:current().id,agent_id:agentId,session_id:new FormData(form).get('native_session')})});
+  const project = current();
+  const bound=state.runtime?.bindings?.find(b=>b.project===project.id && b.agent===agentId)?.session;
+  const sessions=host.sessions.filter(s=>s.workspace && workspaceKey(s.workspace)===workspaceKey(project.workspace));
+  openModal(name(agentId)+' · 绑定原生会话', sessionPicker(agentId,sessions,bound,true),async form=>{
+    await request('/api/runtime/bind',{method:'POST',headers:{'Content-Type':'application/json','X-Relay-Client':'panel'},body:JSON.stringify({project_id:project.id,agent_id:agentId,session_id:new FormData(form).get('native_session')})});
     state=await request('/api/state');closeModal();render();toast('已绑定真实会话，后续派发由原应用接收。');
   });
 }
@@ -241,9 +275,10 @@ function bindNative(agentId) {
 // create button: a fresh cascade rejects its first message on this install, and
 // offering a button that cannot work would be a false capability claim.
 async function bindAntigravity(agentId) {
+  const project = current();
   let info;
   try {
-    info = await request('/api/native/antigravity/sessions?project_id=' + encodeURIComponent(current().id));
+    info = await request('/api/native/antigravity/sessions?project_id=' + encodeURIComponent(project.id));
   } catch (error) {
     return toast('读不到 Antigravity 会话：' + error.message, true);
   }
@@ -253,15 +288,26 @@ async function bindAntigravity(agentId) {
   }
   const sessions = info.sessions || [];
   if (!sessions.length) {
-    return toast('Antigravity 当前没有可绑定的会话。请在应用里打开该项目的工作区并产生一轮交互后重试；此应用暂不支持由面板新建会话。', true);
+    return toast('Antigravity 暂未报告可绑定的对话。请在原应用打开已有对话，再重新读取会话。', true);
   }
   const same = sessions.filter(s => s.same_workspace);
-  if (!same.length) {
-    return toast('Antigravity 的会话工作区与项目不一致，请先在应用里打开本项目工作区。', true);
+  const selectable = project.discussion && agentId === 'antigravity'
+    ? [...same, ...sessions.filter(s=>s.workspace && !s.same_workspace)]
+    : same;
+  if (!selectable.length) {
+    const advertised = [...new Set(sessions.map(s=>s.workspace).filter(Boolean))];
+    openModal('Antigravity · 需要匹配的工作区', `<p>在 Antigravity 打开下方工作区里的已有对话，再读取会话。</p><label class="field">项目工作区<input class="input" id="antigravity-workspace" readonly value="${esc(project.workspace)}"></label><div class="row wrap">${btn('copy-antigravity-workspace','复制工作区路径','copy')}${btn('bind-native','重新读取会话','','',`data-agent="${esc(agentId)}"`)}</div>${advertised.length?`<details><summary>Antigravity 当前报告的工作区</summary>${advertised.map(path=>`<p><code>${esc(path)}</code></p>`).join('')}</details>`:''}`);
+    return;
   }
-  const bound = state.runtime?.bindings?.find(b => b.project === current().id && b.agent === agentId)?.session;
-  openModal('绑定 Antigravity 既有会话', `<p class="modal-lead">只能选择应用里已经存在的会话，其工作区必须与项目一致。面板会向它派发任务，并在原线程回收执行结果。</p><select class="input" name="native_session">${same.map(s => `<option value="${esc(s.id)}" ${s.id === bound ? 'selected' : ''}>${s.id === bound ? '[本项目已绑定] ' : ''}${s.status === 'CASCADE_RUN_STATUS_IDLE' ? '[空闲] ' : '[运行中] '}${esc(s.title || '未命名会话')} · ${esc(s.id)} · ${esc(s.steps)} 步</option>`).join('')}</select><p class="small muted">本次不支持新建会话：新会话首轮执行会失败，这是已知缺陷。</p>${formActions('确认绑定')}`, async form => {
-    await request('/api/runtime/bind', {method:'POST', headers:{'Content-Type':'application/json','X-Relay-Client':'panel'}, body:JSON.stringify({project_id:current().id,agent_id:agentId,session_id:new FormData(form).get('native_session')})});
+  if (current().id !== project.id) return;
+  const bound = state.runtime?.bindings?.find(b => b.project === project.id && b.agent === agentId)?.session;
+  const note = project.discussion
+    ? '<p>确认后，Antigravity 会用所选对话显示的工作区参与本群讨论。其他成员继续使用各自的绑定。正式立项时，只有工作区匹配的会话会继续绑定。</p>' : '';
+  openModal(name(agentId)+' · 绑定原生会话', note + sessionPicker(agentId,selectable,bound,false), async form => {
+    const sessionId = new FormData(form).get('native_session');
+    const selected = selectable.find(s=>s.id===sessionId);
+    const workspace = project.discussion && selected && !selected.same_workspace ? selected.workspace : null;
+    await request('/api/runtime/bind', {method:'POST', headers:{'Content-Type':'application/json','X-Relay-Client':'panel'}, body:JSON.stringify({project_id:project.id,agent_id:agentId,session_id:sessionId,discussion_workspace:workspace})});
     state = await request('/api/state'); closeModal(); render(); toast('已绑定既有会话，后续派发由 Antigravity 接收。');
   });
 }
@@ -269,7 +315,9 @@ function cards(p) {
   return `<div class="member-grid">${Object.entries(roles).map(([role,label]) => {
     const a = member(p.assignments[role]);
     const followUp = role === 'reporter' ? reportCard(p) : '';
-    return `<article class="member-card"><div class="row">${appIcon(a.id)}<div class="grow"><div class="member-name" title="${esc(a.name)}">${esc(a.name)}</div><div class="member-role">${label}</div></div></div><div class="app-caption">工作应用：${esc(apps[a.app].name)}</div>${roleStatus(p,role)}<div class="native-binding">${nativeInfo(p,a)}${btn('bind-native','绑定原生会话','link','ghost',`data-agent="${a.id}"`)}</div>${followUp}<div class="member-footer">${presence(a)}${btn('connect','接入','link','ghost',`data-agent="${a.id}"`)}</div></article>`;
+    const parallel = role === 'executor' && !p.demo && !p.closed && ['codex','dsh'].includes(a.app)
+      ? btn('parallel-configure', p.parallel_execution?.enabled ? `并行执行 · ${p.parallel_execution.limit} 个会话` : '设置并行执行', 'layers', 'ghost') : '';
+    return `<article class="member-card"><div class="row">${appIcon(a.id)}<div class="grow"><div class="member-name" title="${esc(a.name)}">${esc(a.name)}</div><div class="member-role">${label}</div></div></div><div class="app-caption">工作应用：${esc(apps[a.app].name)}</div>${roleStatus(p,role)}<div class="native-binding">${nativeInfo(p,a)}${btn('bind-native','绑定原生会话','link','ghost',`data-agent="${a.id}"`)}${parallel}</div>${followUp}<div class="member-footer">${presence(a)}${btn('connect','接入','link','ghost',`data-agent="${a.id}"`)}</div></article>`;
   }).join('')}</div>`;
 }
 // The follow-up report lives on the reporter's card, because that is the member
@@ -299,9 +347,25 @@ function progress(p) {
   let stage = p.summary ? 3 : p.tasks.length && p.tasks.every(t => t.status === 'done') ? 3 : p.tasks.length && p.tasks.every(t => ['review','done'].includes(t.status)) ? 2 : p.tasks.some(t => t.dispatched) ? 1 : 0;
   return `<div class="progress" aria-label="任务阶段">${['方案与分工','开发执行','结果核验','汇总交付'].map((label,i) => `${i ? '<span class="line"></span>' : ''}<span class="step ${i < stage ? 'complete' : i === stage ? 'current' : ''}"><span class="step-icon">${i < stage ? icon('check') : ''}</span>${label}</span>`).join('')}</div>`;
 }
+const parallelStatuses = {
+  waiting:'等待安排', planning:'主会话安排中', ready:'等待并发名额', creating:'创建会话中',
+  queued:'等待接收', running:'原生会话执行中', review:'待核验', blocked:'受阻',
+  rate_limited:'限流等待', uncertain:'需核对原生回执', integrated:'已合入', closed:'已结束',
+};
+
+function parallelWorkers(p) {
+  return (state.runtime?.parallel_tasks || []).filter(w => w.project === p.id);
+}
+
+function parallelLabel(worker, task) {
+  if (worker.status === 'review' && task.status === 'done') return '待合入';
+  return parallelStatuses[worker.status] || worker.status;
+}
+
 function tasks(p) {
   const visible=p.tasks.filter(t=>!t.archived);
-  return `<div class="task-table"><table><thead><tr><th>工作板块</th><th>负责人</th><th>状态</th><th>管理</th></tr></thead><tbody>${visible.map((t,i) => `<tr><td><div class="task-title">${icon(i % 2 ? 'screen' : 'layers')}<button data-action="task-detail" data-task="${t.id}">${esc(t.title)}</button></div></td><td class="owner-cell">${esc(name(t.owner))}</td><td>${badge(...statuses[t.status], t.status === 'blocked' ? 'clock' : t.status === 'done' ? 'check' : '')}</td><td>${btn('record-archive','回收','close','ghost',`data-kind="task" data-item="${t.id}"`)}</td></tr>`).join('')}</tbody></table>${!visible.length ? '<div class="table-empty">暂无可见工作板块，可从回收区恢复。</div>' : ''}</div><div class="table-actions">${p.closed ? '' : btn('new-task','添加板块','plus','ghost')}<span class="hint">执行结果提交后，由监督者核验</span>${p.closed ? badge('任务已结束，不再派发') : !p.demo ? btn('dispatch','派发任务','play','',p.paused || !visible.some(t => !t.dispatched) ? 'disabled' : '') : badge('演示数据，不派发到应用')}${btn('record-bin','记录回收区','layers','ghost')}</div>`;
+  const workers = new Map(parallelWorkers(p).map(w => [w.task,w]));
+  return `<div class="task-table"><table><thead><tr><th>工作板块</th><th>负责人</th><th>状态</th><th>管理</th></tr></thead><tbody>${visible.map((t,i) => `<tr><td><div class="task-title">${icon(i % 2 ? 'screen' : 'layers')}<button data-action="task-detail" data-task="${t.id}">${esc(t.title)}</button></div></td><td class="owner-cell">${esc(name(t.owner))}</td><td>${badge(...statuses[t.status], t.status === 'blocked' ? 'clock' : t.status === 'done' ? 'check' : '')}${workers.has(t.id) ? ` <span class="small muted">${esc(parallelLabel(workers.get(t.id),t))}</span>` : ''}</td><td>${btn('record-archive','回收','close','ghost',`data-kind="task" data-item="${t.id}"`)}</td></tr>`).join('')}</tbody></table>${!visible.length ? '<div class="table-empty">暂无可见工作板块，可从回收区恢复。</div>' : ''}</div><div class="table-actions">${p.closed ? '' : btn('new-task','添加板块','plus','ghost')}<span class="hint">执行结果提交后，由监督者核验</span>${p.closed ? badge('任务已结束，不再派发') : !p.demo ? btn('dispatch','派发任务','play','',p.paused || !visible.some(t => !t.dispatched) ? 'disabled' : '') : badge('演示数据，不派发到应用')}${workers.size && !p.closed ? btn('parallel-integrate','并行成果合入','layers','ghost',p.paused ? 'disabled' : '') : ''}${btn('record-bin','记录回收区','layers','ghost')}</div>`;
 }
 // Unread mentions of the user. The server counts them per issue (and per project
 // chat as "project"); the panel draws a red dot and clears a mention only when
@@ -369,7 +433,7 @@ async function cleanupRestore(planId) {
   toast(`已恢复 ${result.restored.length} 项${result.skipped.length ? `；${result.skipped.length} 项未恢复（原位置已有同名文件或已不存在）` : ''}。`);
 }
 function memberPage() {
-  return `<section class="page"><div class="section-heading"><div><h1>成员与分工</h1><p>每个成员绑定一个工作应用，用职责区分同一应用中的不同会话</p></div>${btn('new-agent','添加成员','plus')}</div><div class="member-grid">${state.agents.map(a => `<article class="member-card"><div class="row">${appIcon(a.id)}<div class="grow"><div class="member-name">${esc(a.name)}</div><div class="member-role">${esc(apps[a.app].name)}</div></div>${btn('edit-agent','编辑','edit','ghost',`data-agent="${a.id}"`)}</div><div>${presence(a)}</div><div class="small muted">${a.session ? '最近会话：'+esc(a.session) : '尚无应用会话响应'}</div>${btn('connect','连接应用会话','link','full',`data-agent="${a.id}"`)}</article>`).join('')}</div><div class="connection-note"><strong>第一版的接入方式</strong><br>点击“连接应用会话”，确认授权后由面板自动完成接入配置。应用会话可领取任务、汇报进度、发起议题并读取你的决定。面板不会自行唤醒已结束的会话，也不会代替原应用调用模型。暂停为协作通知，需要应用会话配合。</div></section>`;
+  return `<section class="page"><div class="section-heading"><div><h1>成员与分工</h1><p>在这里连接本机应用。项目分工和工作会话在各项目中设置。</p></div>${btn('new-agent','添加成员','plus')}</div><div class="member-grid">${state.agents.map(a => `<article class="member-card"><div class="row">${appIcon(a.id)}<div class="grow"><div class="member-name">${esc(a.name)}</div><div class="member-role">${esc(apps[a.app].name)}</div></div>${btn('edit-agent','编辑','edit','ghost',`data-agent="${a.id}"`)}</div><div>${presence(a)}</div><div class="small muted">${a.session ? '最近会话：'+esc(a.session) : '尚无应用会话响应'}</div>${a.id==='deepseek' ? btn('private-desk',privateDeskLabel,'link','primary full') : ''}${btn('connect','连接应用会话','link','full',`data-agent="${a.id}"`)}</article>`).join('')}</div><div class="connection-note"><strong>第一版的接入方式</strong><br>点击“连接应用会话”，确认授权后由面板自动完成接入配置。应用会话可领取任务、汇报进度、发起议题并读取你的决定。面板不会自行唤醒已结束的会话，也不会代替原应用调用模型。暂停为协作通知，需要应用会话配合。</div></section>`;
 }
 function issuesPage(p) {
   return `<section class="page"><div class="section-heading"><div><h1>议题群聊</h1><p>围绕具体问题讨论；项目级讨论在没有议题时也能继续</p></div><div class="row">${btn('open-project-chat','项目群聊','chat','ghost')}${p.closed ? '' : btn('new-issue','发起议题','plus')}</div></div><div class="issue-page-grid">${p.issues.filter(i=>!i.archived).map(i => issueCard(i,true)).join('') || `<div class="empty">${icon('chat')}还没有议题。你或负责此任务的成员都可以发起；只是想说明进度或交接，也可以直接打开项目群聊。<div class="empty-actions">${p.closed ? '' : btn('new-issue','发起议题','plus')}${btn('open-project-chat','打开项目群聊','chat','ghost')}</div></div>`}</div></section>`;
@@ -455,7 +519,7 @@ async function projectRetire(projectId) {
     state = result.state;
     const next = state.projects.find(x => !x.demo) || state.projects[0];
     ui.project = next.id; ui.issue = null; ui.chat = false; ui.page = 'overview';
-    localStorage.setItem('relay.project', ui.project); saveChat();
+    if (p) localStorage.setItem('relay.project', ui.project); saveChat();
     closeModal(); render();
     toast(`已移入回收区；可恢复文件：${result.result.recover}`);
   });
@@ -481,7 +545,7 @@ function deliveries(p) {
   const events = state.events.filter(e => e.project === p.id);
   return `<section class="page"><div class="section-heading"><div><h1>交付记录</h1><p>按项目归档交付说明、核验依据和决策历史</p></div>${btn('export','导出当前项目','download')}</div><div class="delivery-projects">${state.projects.map(project => `<button class="delivery-project ${project.id===p.id ? 'selected' : ''}" data-action="delivery-project" data-project="${project.id}">${icon('folder')}<span class="grow"><strong>${esc(project.title)}</strong><span class="small muted">${project.tasks.filter(t=>t.status==='done').length} / ${project.tasks.length} 个板块已验收${project.demo ? ' · 演示' : ''}</span></span>${badge(project.summary ? '已提交汇总' : '待交付',project.summary ? 'green' : '')}</button>`).join('')}</div><div class="delivery-project-heading"><h2>${esc(p.title)}</h2><p>${esc(p.workspace || (p.demo ? '演示项目' : '工作区尚未指定'))}</p></div><section class="delivery-panel"><h2>成果汇总</h2>${p.summary ? `<div class="row small muted">${appIcon(p.summary.actor,true)}${esc(name(p.summary.actor))} · ${esc(datetime(p.summary.created))}</div><pre>${esc(p.summary.body)}</pre>` : '<p class="page-lead">汇总负责人尚未提交。各工作板块核验通过、议题处理完毕后，可从任务总览派发汇总。</p>'}</section>${p.tasks.filter(t => t.evidence).map(t => `<section class="delivery-panel"><div class="row between"><h2>${esc(t.title)}</h2>${badge(...statuses[t.status])}</div><div class="small muted">成员汇报 · ${esc(name(t.owner))}</div><div class="deliverable-evidence">${esc(t.evidence)}</div><div class="small muted">核验依据</div><div class="deliverable-evidence">${esc(t.review || '尚未核验，成员自述不等于验收通过。')}</div></section>`).join('')}<h2 class="timeline-heading">任务时间线</h2><div class="history">${events.map(e => `<article class="history-event"><div class="small">${esc(datetime(e.created))} · ${esc(name(e.actor))}</div><p>${esc(e.detail.text || e.detail.name || e.kind)}</p>${e.detail.evidence ? `<p class="muted">${esc(e.detail.evidence)}</p>` : ''}</article>`).join('') || '<div class="empty">暂无记录</div>'}</div></section>`;
 }
-const projectMembers = p => [...new Set([...Object.values(p.assignments || {}), ...(p.tasks || []).map(t => t.owner), ...(p.issues || []).flatMap(i => i.members)])].filter(id => state.agents.some(a => a.id === id));
+const projectMembers = p => [...new Set([...Object.values(p.assignments || {}), ...(p.discussion_members || []), ...(p.tasks || []).map(t => t.owner), ...(p.issues || []).flatMap(i => i.members)])].filter(id => state.agents.some(a => a.id === id));
 function currentThread(p = current()) {
   if (ui.chatMode === 'project') return {id:'project', mode:'project', title:'项目群聊', messages:p.chat || [], members:projectMembers(p), locked:!!p.closed};
   const i = currentIssue();
@@ -504,29 +568,37 @@ function execLog(p) {
   const head = `<div class="exec-head">${badge(`执行会话 ${binding.session.slice(-12)}`)} ${badge(`绑定轮次 ${binding.generation || 1}`)}<div class="small muted">这是面板实际派发的原生会话，可能不是你正在看的窗口；换绑后只显示当前会话的活动，旧会话历史不会混入。</div></div>`;
   const turnRows = events.map(e => `<article class="message"><div class="message-body"><div class="message-meta"><strong>${esc(e.type)}</strong>${badge(`turn ${e.seq}`)}<time datetime="${esc(e.created)}">${esc(date(e.created))}</time></div><div class="message-text">${esc(e.data?.name || e.data?.model || e.data?.text || JSON.stringify(e.data || {}))}${e.data?.reason ? `<br>${esc(JSON.stringify(e.data.reason))}` : ''}</div></div></article>`).join('');
   const jobRows = jobs.map(j => `<article class="message"><div class="message-body"><div class="message-meta"><strong>${esc(j.detail.kind)}</strong>${badge(j.status)}${j.detail.generation ? badge(`代次 ${j.detail.generation}`) : ''}<time datetime="${esc(toDate(j.updated)?.toISOString() || '')}">${esc(date(j.updated))}</time></div><div class="message-text">${esc(j.detail.receipt || '等待原应用回执')}${j.detail.merged_events?.length ? `<br>合并事件：${j.detail.merged_events.join('、')}` : ''}</div></div></article>`).join('');
-  return `${head}<div class="exec-section"><h4>原生工具与对话（${events.length}）</h4>${turnRows || '<p class="small muted">还没有收到原生活动。</p>'}</div><div class="exec-section"><h4>派发与回执（${jobs.length}）</h4>${jobRows || '<p class="small muted">还没有派发记录。</p>'}</div>`;
+  return `${head}${generatedImages(p.id)}<div class="exec-section"><h4>原生工具与对话（${events.length}）</h4>${turnRows || '<p class="small muted">还没有收到原生活动。</p>'}</div><div class="exec-section"><h4>派发与回执（${jobs.length}）</h4>${jobRows || '<p class="small muted">还没有派发记录。</p>'}</div>`;
 }
 function chat(p = current()) {
   const t = currentThread(p);
   if (!t) return '';
   const project = t.mode === 'project';
+  const discussion = project && p.discussion;
+  const chatTitle = discussion ? '讨论群聊' : project ? '项目群聊' : '议题群聊';
   const draft = ui.drafts[t.id] || '';
   const files = ui.files[t.id] || [];
   const close = ui.standalone ? btn('back','返回总览','arrow','ghost') : `<button class="icon-btn" data-action="popout" title="在独立窗口打开群聊" aria-label="在独立窗口打开群聊">${icon('external')}</button><button class="icon-btn" data-action="close-chat" title="收起群聊" aria-label="收起群聊">${icon('close')}</button>`;
   const members = t.members.filter(id => id !== 'user');
   const inviteBtn = project ? '' : btn('invite','','plus','ghost',`data-issue="${t.issue.id}" aria-label="邀请成员"`)+btn('remove-member','','minus','ghost',`data-issue="${t.issue.id}" aria-label="移出成员"`);
-  const note = t.locked ? '<div class="chat-note">任务已结束：群聊保留为只读记录，历史消息与决定仍可导出。</div>' : p.demo ? '<div class="chat-note">演示任务：可体验交互，不会请求模型或收到真实 AI 回复。</div>' : `<div class="chat-note">${project ? '项目群聊对所有任务成员可见；' : ''}消息进入成员信箱，应用主动读取后才能响应。Ctrl / ⌘ + Enter 发送</div>`;
+  const note = t.locked ? '<div class="chat-note">任务已结束：群聊保留为只读记录，历史消息与决定仍可导出。</div>' : p.demo ? '<div class="chat-note">演示任务：可体验交互，不会请求模型或收到真实 AI 回复。</div>' : `<div class="chat-note">${project ? '消息进入成员信箱，应用读取后响应。' : '用 @ 指定本轮执行成员。你不点名时，本轮通知全组。'} Ctrl / ⌘ + Enter 发送</div>`;
   const composer = t.locked ? '' : `<div class="chat-composer"><textarea id="chat-input" data-focus="chat-input" maxlength="12000" placeholder="${project ? '向项目成员说明进度、提问或交接…' : '发消息，或 @ 指定成员…'}" aria-label="群聊消息">${esc(draft)}</textarea><div class="draft-files">${files.map((f,index) => `<span class="draft-file"><span>${esc(f.name)}</span><button data-action="remove-file" data-index="${index}" aria-label="移除附件 ${esc(f.name)}">×</button></span>`).join('')}</div><div class="composer-tools"><div class="row"><button class="icon-btn" data-action="attach" aria-label="添加附件" title="添加附件（每个不超过 5 MB）">${icon('attach')}</button><button class="icon-btn" data-action="attach-image" aria-label="添加图片" title="添加图片">${icon('image')}</button><button class="icon-btn" data-action="mention" aria-label="提及成员" title="提及成员">@</button></div><button class="send-btn" data-action="send" aria-label="发送消息" title="发送消息" ${ui.submitting ? 'disabled' : ''}>${icon('send')}</button></div></div>`;
   const meta = project ? `任务：${esc(p.title)} &nbsp; · &nbsp; 群主：我` : `发起：${esc(name(t.issue.creator))} &nbsp; · &nbsp; 群主：我`;
-  const resolveBtn = !project && t.issue.status === 'open' && !t.issue.options.length ? btn('resolve-discussion','标记议题已解决','check','discussion-resolve',`data-issue="${t.issue.id}"`) : '';
-  return `<aside class="chat-drawer" aria-label="${project ? '项目群聊' : '议题群聊'}"><section class="chat-panel"><header class="chat-header"><div class="chat-heading"><h2>${project ? '项目群聊' : '议题群聊'}</h2><div class="row">${close}</div></div><div class="chat-topic">${project ? '任务级讨论' : esc(t.title)}</div><div class="issue-meta">${meta}</div><div class="chat-members">${chip('user')}${members.map(chip).join('')}${inviteBtn}</div>${resolveBtn}</header><div class="chat-messages" id="chat-scroll">${chatLog(t)}</div>${note}${composer}<details class="exec-drawer" ${ui.execOpen ? 'open' : ''}><summary>执行会话输出与回执</summary>${execLog(p)}</details></section></aside>`;
+  const resolveBtn = discussion && !t.locked ? btn('confirm-discussion','确认方案并立项','check','primary') : !project && t.issue.status === 'open' && !t.issue.options.length ? btn('resolve-discussion','标记议题已解决','check','discussion-resolve',`data-issue="${t.issue.id}"`) : '';
+  return `<aside class="chat-drawer" aria-label="${chatTitle}"><section class="chat-panel"><header class="chat-header"><div class="chat-heading"><h2>${chatTitle}</h2><div class="row">${close}</div></div><div class="chat-topic">${discussion ? esc(p.title) : project ? '任务级讨论' : esc(t.title)}</div><div class="issue-meta">${meta}</div><div class="chat-members">${chip('user')}${members.map(chip).join('')}${inviteBtn}</div>${resolveBtn}</header><div class="chat-messages" id="chat-scroll">${chatLog(t)}</div>${note}${composer}<details class="exec-drawer" ${ui.execOpen ? 'open' : ''}><summary>执行会话输出与回执</summary>${execLog(p)}</details></section></aside>`;
+}
+
+function projectHeader(p) {
+  return `<span class="top-divider"></span><span class="project-name" title="${esc(p.title)}">${p.discussion?'讨论':'项目'}：${esc(p.title)}</span>${p.demo ? '<button class="demo-badge demo-reset" data-action="reset-demo" title="重置演示场景">演示任务 ↺</button>' : ''}<span class="spacer"></span><span class="version">Codex + DSH${state.app_version ? ` · v${esc(state.app_version)}` : ""}</span>${btn('open-project-chat',(p.discussion?'讨论群聊':'项目群聊') + (p.chat?.length ? ' '+p.chat.length : '') + (mentionCount(p,'project') ? ` · @${mentionCount(p,'project')} 未读` : ''),'chat','ghost')}${p.closed ? `<span class="badge">已结束 · 只读</span>${!p.demo ? btn('forget-project','移入回收区','archive','ghost') : ''}` : `${btn('pause',p.paused ? '恢复派发' : '暂停全部',p.paused ? 'play' : 'pause')}${!p.demo ? btn('close-project','结束任务','check','ghost') : ''}`}`;
 }
 
 function render() {
   if (!state) return;
   const p = current();
-  if (!p) return;
-  ui.project = p.id;
+  const globalPage = isGlobalPage();
+  if (!p && !globalPage) return;
+  if (!globalPage) ui.project = p.id;
+  if (!ui.standalone) localStorage.setItem('relay.globalPage', globalPage ? ui.page : '');
   const focused = document.activeElement?.dataset.focus;
   const selection = focused && !ui.composing ? [document.activeElement.selectionStart,document.activeElement.selectionEnd] : null;
   const oldChat = $('#chat-scroll');
@@ -534,13 +606,14 @@ function render() {
   const oldCanvas = $('.canvas')?.scrollTop || 0;
   document.body.classList.toggle('standalone',ui.standalone);
   document.body.classList.toggle('is-offline',ui.offline);
-  document.title = `${p.title} · Stage Relay`;
-  const openCount = p.issues.filter(i => i.status === 'open').length;
-  const mentionTotal = p.mention_total || 0;
+  const globalTitle = ui.page === 'private' ? 'DSH 私密工单' : '成员与分工';
+  document.title = `${globalPage ? globalTitle : p.title} · Stage Relay`;
+  const openCount = globalPage ? 0 : p.issues.filter(i => i.status === 'open').length;
+  const mentionTotal = globalPage ? 0 : p.mention_total || 0;
   if (ui.standalone) {
     $('#app').innerHTML = `<div class="layout">${chat(p) || '<div class="empty">找不到会话，请返回任务总览。</div>'}</div>`;
   } else {
-    $('#app').innerHTML = `<div class="layout"><aside class="sidebar"><div class="brand"><img src="/assets/relay.svg" alt=""><span>Stage Relay</span></div><nav class="nav" aria-label="主导航">${[['overview','任务总览','tasks'],['members','成员与分工','users'],['issues','议题群聊','chat'],['deliveries','交付记录','file'],['settings','设置与占用','layers']].map(([page,label,ico]) => `<button data-action="nav" data-page="${page}" class="${ui.page === page ? 'active' : ''}" title="${label}" ${ui.page === page ? 'aria-current="page"' : ''}>${icon(ico)}<span>${label}</span>${page === 'issues' && (openCount || mentionTotal) ? `<b class="count${mentionTotal ? ' mention' : ''}"${mentionTotal ? ` title="${mentionTotal} 条提到你的未读消息"` : ''}>${mentionTotal ? `@${mentionTotal}` : openCount}</b>` : ''}</button>`).join('')}</nav><div class="projects"><span class="eyebrow">当前项目</span>${state.projects.map(project => `<div class="project-row"><button class="project-link ${p.id === project.id ? 'active' : ''}" data-action="project" data-project="${project.id}" title="${esc(project.title)}">${icon('folder')}<span>${esc(project.title)}</span>${project.demo ? '<small class="demo-dot">演示</small>' : ''}</button>${project.demo ? '' : `<button class="project-remove" data-action="project-retire" data-project="${project.id}" title="把这条项目记录移入回收区（可恢复）" aria-label="移入回收区">${icon('archive')}</button>`}</div>`).join('')}</div><div class="sidebar-bottom"><button class="new-project" data-action="new-project" title="新建任务">${icon('plus')}新建任务</button><div class="local-status"><i class="dot"></i>${ui.offline ? '连接中断 · 正在重试' : '本地运行 · 自动保存'}</div></div></aside><div class="shell"><header class="topbar"><span class="topbar-title">多 Agent 协作台</span><span class="top-divider"></span><span class="project-name" title="${esc(p.title)}">项目：${esc(p.title)}</span>${p.demo ? '<button class="demo-badge demo-reset" data-action="reset-demo" title="重置演示场景">演示任务 ↺</button>' : ''}<span class="spacer"></span><span class="version">Codex + DSH${state.app_version ? ` · v${esc(state.app_version)}` : ""}</span>${btn('open-project-chat',(p.chat?.length ? `项目群聊 ${p.chat.length}` : '项目群聊') + (mentionCount(p,'project') ? ` · @${mentionCount(p,'project')} 未读` : ''),'chat','ghost')}${p.closed ? `<span class="badge">已结束 · 只读</span>${!p.demo ? btn('forget-project','移入回收区','archive','ghost') : ''}` : `${btn('pause',p.paused ? '恢复派发' : '暂停全部',p.paused ? 'play' : 'pause')}${!p.demo ? btn('close-project','结束任务','check','ghost') : ''}`}<span class="user"><span class="avatar-user">我</span><span>我 · 群主</span></span></header>${ui.offline ? '<div class="offline-banner">暂时无法连接本地服务。页面内容为上次保存的数据，正在尝试恢复连接。</div>' : ''}<div class="main-frame"><main class="canvas">${ui.page === 'members' ? memberPage() : ui.page === 'issues' ? issuesPage(p) : ui.page === 'deliveries' ? deliveries(p) : ui.page === 'settings' ? settingsPage(p) : overview(p)}</main>${ui.chat ? chat(p) : ''}</div></div></div>`;
+    $('#app').innerHTML = `<div class="layout"><aside class="sidebar"><div class="brand"><img src="/assets/relay.svg" alt=""><span>Stage Relay</span></div><nav class="nav" aria-label="主导航">${[['overview','任务总览','tasks'],['members','成员与分工','users'],['issues','议题群聊','chat'],['deliveries','交付记录','file'],['settings','设置与占用','layers']].map(([page,label,ico]) => `<button data-action="nav" data-page="${page}" class="${ui.page === page ? 'active' : ''}" title="${label}" ${ui.page === page ? 'aria-current="page"' : ''}>${icon(ico)}<span>${label}</span>${page === 'issues' && (openCount || mentionTotal) ? `<b class="count${mentionTotal ? ' mention' : ''}"${mentionTotal ? ` title="${mentionTotal} 条提到你的未读消息"` : ''}>${mentionTotal ? `@${mentionTotal}` : openCount}</b>` : ''}</button>`).join('')}<button data-action="private-desk" ${ui.page === 'private' ? 'class="active" aria-current="page"' : ''} title="${privateDeskLabel}" aria-label="${privateDeskLabel}">${icon("link")}<span>${privateDeskLabel}</span>${privateBadge()}</button></nav><div class="projects"><span class="eyebrow">${globalPage ? '项目列表' : '当前项目'}</span>${state.projects.map(project => `<div class="project-row"><button class="project-link ${!globalPage && p.id === project.id ? 'active' : ''}" data-action="project" data-project="${project.id}" title="${esc(project.title)}">${icon(project.discussion?'chat':'folder')}<span>${esc(project.title)}</span>${project.demo ? '<small class="demo-dot">演示</small>' : ''}</button>${globalPage || project.demo ? '' : `<button class="project-remove" data-action="project-retire" data-project="${project.id}" title="把这条项目记录移入回收区（可恢复）" aria-label="移入回收区">${icon('archive')}</button>`}</div>`).join('')}</div><div class="sidebar-bottom"><button class="new-project" data-action="new-project" title="新建任务">${icon('plus')}新建任务</button><button class="new-project new-discussion" data-action="new-discussion">${icon('chat')}新建讨论群聊</button><div class="local-status"><i class="dot"></i>${ui.offline ? '连接中断 · 正在重试' : '本地运行 · 自动保存'}</div></div></aside><div class="shell"><header class="topbar"><span class="topbar-title">多 Agent 协作台</span>${globalPage ? '<span class="top-divider"></span><span class="global-context">全局管理</span><span class="spacer"></span>' : projectHeader(p)}<span class="user"><span class="avatar-user">我</span><span>${globalPage ? '我' : '我 · 群主'}</span></span></header>${ui.offline ? '<div class="offline-banner">暂时无法连接本地服务。页面内容为上次保存的数据，正在尝试恢复连接。</div>' : ''}<div class="main-frame"><main class="canvas">${ui.page === 'private' ? privateDeskPage() : ui.page === 'members' ? memberPage() : p.discussion && ui.page !== 'settings' ? discussionPage(p) : ui.page === 'issues' ? issuesPage(p) : ui.page === 'deliveries' ? deliveries(p) : ui.page === 'settings' ? settingsPage(p) : overview(p)}</main>${!globalPage && ui.chat ? chat(p) : ''}</div></div></div>`;
   }
   if ($('.canvas')) $('.canvas').scrollTop = oldCanvas;
   const newChat = $('#chat-scroll');
@@ -554,20 +627,105 @@ function render() {
 const modal = $('#modal');
 let modalSubmit;
 function closeModal() { modal.close(); modalSubmit = null; delete modal.dataset.connectionAgent; delete modal.dataset.connectionLoading; }
-function openModal(title, content, submit = null) {
+function openModal(title, content, submit = null, compact = false) {
+  modal.dataset.compact = String(compact);
   if (modal.open) modal.close();
   delete modal.dataset.connectionAgent;
   delete modal.dataset.connectionLoading;
   modal.innerHTML = `<header class="modal-head"><h2 id="modal-title">${esc(title)}</h2><button type="button" class="icon-btn" data-action="close-modal" aria-label="关闭">${icon('close')}</button></header><div class="modal-content">${submit ? '<form id="modal-form" class="form-grid">' : ''}${content}${submit ? '<div class="form-error" id="form-error" hidden></div></form>' : ''}</div>`;
+  const footer = modal.querySelector('#modal-form > .form-actions');
+  if (footer) {
+    const form = footer.parentElement;
+    const body = document.createElement('div');
+    body.className = 'form-grid modal-fields';
+    form.className = 'modal-layout';
+    const error = form.querySelector('#form-error');
+    for (const child of [...form.childNodes]) {
+      if (child !== footer && child !== error) body.append(child);
+    }
+    form.replaceChildren(body, error, footer);
+  }
   modalSubmit = submit;
   modal.showModal();
 }
-const formActions = (label = '保存') => `<div class="form-actions">${btn('close-modal','取消')}<button type="submit" class="btn primary">${label}</button></div>`;
+const formActions = (label = '保存', extra = '') => `<div class="form-actions">${extra}${btn('close-modal','取消')}<button type="submit" class="btn primary">${label}</button></div>`;
 const field = (label, input, help = '') => `<label class="field">${label}${input}${help ? `<span>${help}</span>` : ''}</label>`;
 const input = (fieldName, placeholder = '', value = '', extra = '') => `<input class="input" name="${fieldName}" placeholder="${esc(placeholder)}" value="${esc(value)}" ${extra}>`;
 const textarea = (fieldName, placeholder = '', value = '', extra = '') => `<textarea class="input" name="${fieldName}" placeholder="${esc(placeholder)}" ${extra}>${esc(value)}</textarea>`;
 const selectAgent = (fieldName, selected) => `<select class="input" name="${fieldName}">${agentOptions(selected)}</select>`;
 const assignmentFields = assignments => Object.entries(roles).map(([role,label]) => field(label,selectAgent(role,assignments[role]))).join('');
+const defaultAssignments = {planner:'codex',executor:'deepseek',reporter:'codex'};
+
+async function projectModelCatalog(agentId) {
+  if (member(agentId)?.app === 'antigravity') {
+    return request('/api/native/antigravity/models',{method:'POST',headers:{'Content-Type':'application/json','X-Relay-Client':'panel'},body:'{}'});
+  }
+  return nativeCommand(agentId,'model-catalog',null,null);
+}
+
+function projectEffortField(id, model, saved) {
+  const efforts = model?.efforts || (saved?.reasoningEffort ? [saved.reasoningEffort] : []);
+  if (!efforts.length) return '';
+  const inherited = model?.effortDefault ? '原应用默认 · ' + model.effortDefault : '原应用默认';
+  return `<label class="field">思考深度<select data-project-effort="${esc(id)}" class="input"><option value="">${esc(inherited)}</option>${efforts.map(e=>`<option value="${esc(e)}"${saved?.reasoningEffort===e?' selected':''}>${esc(e)}</option>`).join('')}</select></label>`;
+}
+
+function openModelForm(title, fields, submitLabel, memberIds, initial, submit, loadCatalog = projectModelCatalog) {
+  const catalog = new Map();
+  const picks = new Map(Object.entries(initial || {}).map(([id,selection]) => [id,{...selection}]));
+  openModal(title,fields + '<div id="project-models" class="project-models"></div>' + formActions(submitLabel), async form => {
+    const ids = [...new Set(memberIds(form))];
+    const models = Object.fromEntries(ids.filter(id=>picks.has(id)).map(id=>[id,picks.get(id)]));
+    await submit(new FormData(form),models);
+  });
+  const form = document.getElementById('modal-form');
+  if (!form) return;
+  const slot = form.querySelector('#project-models');
+  const key = m => JSON.stringify([m.provider || '', m.model]);
+  function draw() {
+    const ids = [...new Set(memberIds(form))].filter(id=>member(id));
+    slot.innerHTML = ids.length ? '<h3>成员模型</h3>' + ids.map(id => {
+      const entry = catalog.get(id);
+      const saved = picks.get(id);
+      const choices = [...(entry?.models || [])];
+      if (saved && !choices.some(m=>key(m)===key(saved))) choices.unshift(saved);
+      const effortControl = saved ? projectEffortField(id, choices.find(m=>key(m)===key(saved)), saved) : '';
+      return `<div class="project-model-card"><div class="row">${appIcon(id,true)}<strong>${esc(name(id))}</strong></div><div class="model-controls"><label><span>模型</span><select aria-label="${esc(name(id))} 的模型" class="input" data-project-model="${esc(id)}"><option value="">沿用原生会话模型</option>${choices.map(m=>`<option value="${esc(key(m))}" ${saved && key(m)===key(saved)?'selected':''}>${esc(m.label || m.model)}${m.label && m.label!==m.model?' · '+esc(m.model):''}</option>`).join('')}</select></label><button type="button" class="btn" data-model-catalog="${esc(id)}" ${entry?.loading?'disabled':''}>${entry?.loading?'读取中…':'读取模型列表'}</button></div>${effortControl}${entry?.error?`<small role="status">${esc(entry.error)}</small>`:''}</div>`;
+    }).join('') : '';
+  }
+  form.addEventListener('change',event => {
+    const select = event.target;
+    if (select.dataset.projectModel) {
+      const id = select.dataset.projectModel;
+      if (select.value) {
+        const [provider,model] = JSON.parse(select.value);
+        picks.set(id,{provider,model});
+      } else picks.delete(id);
+      draw();
+      [...slot.querySelectorAll('[data-project-model]')].find(el=>el.dataset.projectModel===id)?.focus();
+    } else if (select.dataset.projectEffort) {
+      const model = picks.get(select.dataset.projectEffort);
+      if (model && select.value) model.reasoningEffort = select.value;
+      else if (model) delete model.reasoningEffort;
+    } else if (select.matches('[name="planner"],[name="executor"],[name="reporter"],[name="discussion_member"]')) draw();
+  });
+  slot.addEventListener('click',async event => {
+    const id = event.target.closest('[data-model-catalog]')?.dataset.modelCatalog;
+    if (!id || catalog.get(id)?.loading) return;
+    catalog.set(id,{loading:true}); draw();
+    try {
+      const {models} = await loadCatalog(id);
+      if (!models?.length) throw new Error('原应用未返回可用模型。');
+      catalog.set(id,{models});
+    } catch (error) { catalog.set(id,{error:error.message}); }
+    if (form.isConnected) draw();
+  });
+  draw();
+}
+
+const roleMembers = form => Object.keys(roles).map(role=>form.elements.namedItem(role)?.value).filter(Boolean);
+const assignmentsFrom = fields => Object.fromEntries(Object.keys(roles).map(role=>[role,fields.get(role)]));
+const setupNotice = project => Object.entries(project.session_setup || {}).map(([id,status])=>name(id)+'：'+status).join('；');
 
 function workspaceField(value = '') {
   return `<label class="field">本地工作区 <div class="workspace-chooser">${input('workspace','选择文件夹或填写完整本地路径',value,'required maxlength="1000"')}${btn('choose-workspace','选择或新建','folder')}</div><span>每个任务必须绑定一个文件夹。系统选择器中也可以新建文件夹。</span></label><label class="checkbox-label"><input type="checkbox" name="create_workspace">路径不存在时，创建此文件夹</label>`;
@@ -587,11 +745,76 @@ function setWorkspace() {
   });
 }
 function newProject() {
-  openModal('新建任务', `<p class="modal-lead">先明确目标，再指定这次合作的负责人。创建后可以继续添加工作板块。</p>${field('任务名称',input('title','例如：制作个人项目主页','','required maxlength="100"'))}${field('任务目标',textarea('goal','希望完成什么？交付时应该满足哪些条件？','','required maxlength="6000"'))}${workspaceField()}${assignmentFields(current().demo ? {planner:"codex",executor:"deepseek",reporter:"codex"} : current().assignments)}${formActions('创建任务')}`, async form => {
-    const a = Object.fromEntries(new FormData(form));
-    const p = await mutate('project_create',{title:a.title,goal:a.goal,workspace:a.workspace,create_workspace:a.create_workspace==='on',assignments:{planner:a.planner,executor:a.executor,reporter:a.reporter}});
+  const project = current();
+  openModelForm('新建任务', `${field('任务名称',input('title','例如：制作个人项目主页','','required maxlength="100"'))}${field('任务目标',textarea('goal','希望完成什么？交付时应该满足哪些条件？','','required maxlength="6000"'))}${workspaceField()}${assignmentFields(project.demo || project.discussion ? defaultAssignments : project.assignments)}`, '创建任务', roleMembers, {}, async (f,models) => {
+    const p = await mutate('project_create',{title:f.get('title'),goal:f.get('goal'),workspace:f.get('workspace'),create_workspace:f.has('create_workspace'),assignments:assignmentsFrom(f),models});
     closeModal(); chooseProject(p.id); toast('任务已创建。添加工作板块后可以派发。');
   });
+}
+function newDiscussion() {
+  const fields = `${field('群聊名称（选填）',input('title','例如：复刻参考界面','','maxlength="100"'))}${field('需求或参考案例',textarea('goal','描述需求，或贴入案例链接并说明想复刻哪些部分。','','required maxlength="6000"'))}<fieldset class="session-picker"><legend>邀请讨论成员</legend><div class="check-group">${state.agents.map(a=>`<label class="checkbox-label"><input type="checkbox" name="discussion_member" value="${esc(a.id)}">${appIcon(a.id,true)}${esc(a.name)}</label>`).join('')}</div></fieldset><div id="discussion-antigravity" class="project-model-card" hidden><strong>Antigravity 对话</strong><small>选择已有对话，讨论群会沿用它的工作区并自动绑定。其他成员新建的讨论会话也会使用这个目录。</small><div class="row">${btn('load-discussion-antigravity','读取已有 Antigravity 对话','chat')}</div><div id="discussion-antigravity-sessions" aria-live="polite"></div></div><details><summary>手动指定工作区（选填）</summary>${field('本地文件夹',input('discussion_workspace','填写已有文件夹的绝对路径'),'未选择已有对话且此处留空时，面板会创建讨论专用目录。')}</details>`;
+  openModelForm('新建讨论群聊',fields,'创建讨论',form=>new FormData(form).getAll('discussion_member'),{},async (f,models)=>{
+    const members = f.getAll('discussion_member');
+    const session = members.includes('antigravity') ? f.get('antigravity_session') : null;
+    const p = await mutate('discussion_create',{title:f.get('title'),goal:f.get('goal'),members,workspace:f.get('discussion_workspace'),antigravity_session:session,models});
+    closeModal(); chooseProject(p.id); openProjectChat(); toast(setupNotice(p) || '讨论已创建。');
+  });
+  const form = document.getElementById('modal-form');
+  const native = form?.querySelector('input[name="discussion_member"][value="antigravity"]');
+  if (native) native.addEventListener('change',()=> {
+    form.querySelector('#discussion-antigravity').hidden = !native.checked;
+    if (!native.checked) {
+      const select = form.elements.namedItem('antigravity_session');
+      if (select) select.value = '';
+      form.elements.namedItem('discussion_workspace').disabled = false;
+    }
+  });
+}
+async function loadDiscussionAntigravity(button) {
+  const form = button.closest('form');
+  const target = form.querySelector('#discussion-antigravity-sessions');
+  const workspace = form.elements.namedItem('discussion_workspace');
+  const previous = form.elements.namedItem('antigravity_session')?.value;
+  button.disabled = true;
+  workspace.disabled = false;
+  target.textContent = '正在读取 Antigravity 对话…';
+  try {
+    const {sessions} = await request('/api/native/antigravity/sessions');
+    if (!target.isConnected) return;
+    const bound = new Set((state.runtime?.bindings || []).map(b=>b.session));
+    const available = sessions.filter(s=>s.workspace && !bound.has(s.id));
+    if (!available.length) {
+      target.textContent = '当前没有可用的对话。已绑定其他项目的对话会保留给原项目。';
+      return;
+    }
+    target.innerHTML = field('已有对话',`<select class="input" name="antigravity_session"><option value="">稍后绑定</option>${available.map(s=>`<option value="${esc(s.id)}">${esc(sessionTitle(s))} · ${esc(s.workspace)}</option>`).join('')}</select>`);
+    const select = form.elements.namedItem('antigravity_session');
+    if (available.some(s=>s.id===previous)) { select.value = previous; workspace.disabled = true; }
+    select.addEventListener('change',()=> {
+      workspace.disabled = Boolean(select.value);
+    });
+  } catch (error) {
+    if (target.isConnected) target.textContent = error.message;
+  } finally { button.disabled = false; }
+}
+function confirmDiscussion() {
+  const p = current();
+  const [first, second=first, third=first] = p.discussion_members;
+  const defaults = {planner:first, executor:second, reporter:third};
+  const workspace = /[\\/]discussions[\\/]project_[a-f0-9]+$/i.test(p.workspace) ? '' : p.workspace;
+  const fields = `${field('项目名称',input('title','',p.title,'required maxlength="100"'))}${field('最终方案与交付标准',textarea('goal','填写讨论后确认的方案、范围与验收标准。','','required maxlength="6000"'))}${field('首个工作板块',input('task_title','例如：实现已确认的首版方案','','required maxlength="150"'))}${workspaceField(workspace)}${assignmentFields(defaults)}`;
+  openModelForm('确认方案并立项',fields,'确认并开始执行',roleMembers,p.models,async (f,models)=>{
+    const result = await mutate('discussion_confirm',{project_id:p.id,title:f.get('title'),goal:f.get('goal'),task_title:f.get('task_title'),workspace:f.get('workspace'),create_workspace:f.has('create_workspace'),assignments:assignmentsFrom(f),models});
+    closeModal(); ui.page='overview'; openProjectChat(); toast(setupNotice(result) || '已立项，首个板块已派发。');
+  });
+}
+
+function discussionPage(p) {
+  const cards = p.discussion_members.map(id=> {
+    const a = member(id);
+    return `<article class="member-card"><div class="row">${appIcon(id)}<strong>${esc(a.name)}</strong></div><div class="native-binding">${nativeInfo(p,a)}${btn('bind-native','绑定原生会话','link','',`data-agent="${esc(id)}"`)}</div><div class="member-footer">${presence(a)}${btn('connect','接入','link','',`data-agent="${esc(id)}"`)}</div></article>`;
+  }).join('');
+  return `<section class="discussion-page"><div class="row between wrap"><h1>${esc(p.title)}</h1>${p.closed?'':btn('confirm-discussion','确认方案并立项','check','primary')}</div><p class="discussion-goal">${esc(p.goal)}</p><div class="row wrap">${btn('open-project-chat','打开讨论群聊','chat')}${badge('立项前讨论')}</div><details class="discussion-workspace"><summary>讨论会话工作区</summary><code>${esc(p.workspace)}</code></details><div class="member-grid">${cards}</div></section>`;
 }
 function assign() {
   openModal('调整成员分工',`<p class="modal-lead">一个成员可以兼任多项职责。这里调整任务角色；已派发板块仍归原执行负责人。切换审核负责人会保留待审核材料；已有连接会复用，连接暂不可用时显示等待，不会重复执行原任务。</p>${assignmentFields(current().assignments)}${formActions()}`,async form => {
@@ -607,7 +830,63 @@ function newTask(t = null) {
 }
 function taskDetail(taskId) {
   const t = current().tasks.find(t => t.id === taskId);
-  openModal(t.title,`<div class="task-detail"><div class="row between"><span class="row small">${appIcon(t.owner,true)}${esc(name(t.owner))}</span>${badge(...statuses[t.status])}</div><h3>验收条件</h3><p>${esc(t.acceptance)}</p><h3>成员汇报与检查结果</h3><p>${esc(t.evidence || '尚未提交。任务派发后，负责应用需要领取并汇报。')}</p><h3>核验依据</h3><p>${esc(t.review || '尚未核验')}</p>${t.review_history?.length ? `<details><summary>此前审核意见（仅供参考）</summary>${t.review_history.map(r=>`<p><strong>${esc(name(r.actor))}</strong> · ${esc(datetime(r.created))}</p><p>${esc(r.evidence)}</p>`).join('')}</details>` : ''}${t.status === 'review' ? `<div class="row wrap">${btn('accept-task','核验通过','check','primary',`data-task="${t.id}"`)}${btn('reject-task','交回返修','edit','',`data-task="${t.id}"`)}</div>` : !t.dispatched ? btn('edit-task','编辑板块','edit','',`data-task="${t.id}"`) : ''}</div>`);
+  openModal(t.title,`<div class="task-detail"><div class="row between"><span class="row small">${appIcon(t.owner,true)}${esc(name(t.owner))}</span>${badge(...statuses[t.status])}</div><h3>验收条件</h3><p>${esc(t.acceptance)}</p>${parallelTaskDetail(t)}<h3>成员汇报与检查结果</h3><p>${esc(t.evidence || '尚未提交。任务派发后，负责应用需要领取并汇报。')}</p><h3>核验依据</h3><p>${esc(t.review || '尚未核验')}</p>${t.review_history?.length ? `<details><summary>此前审核意见（仅供参考）</summary>${t.review_history.map(r=>`<p><strong>${esc(name(r.actor))}</strong> · ${esc(datetime(r.created))}</p><p>${esc(r.evidence)}</p>`).join('')}</details>` : ''}${t.status === 'review' ? `<div class="row wrap">${btn('accept-task','核验通过','check','primary',`data-task="${t.id}"`)}${btn('reject-task','交回返修','edit','',`data-task="${t.id}"`)}</div>` : !t.dispatched ? btn('edit-task','编辑板块','edit','',`data-task="${t.id}"`) : ''}</div>`);
+}
+function parallelTaskDetail(task) {
+  const p = current();
+  const worker = parallelWorkers(p).find(w => w.task === task.id);
+  if (!worker) return '';
+  const activity = (state.runtime?.activity || []).filter(e => worker.session && e.session === worker.session && e.agent === worker.agent);
+  const retry = !p.closed && !p.paused && task.status === 'queued' && ['blocked','uncertain'].includes(worker.status)
+    && (worker.status !== 'uncertain' || worker.session);
+  return `<h3>原生工作会话 · ${esc(parallelLabel(worker,task))}</h3><p>${esc(worker.detail)}</p>
+    ${worker.workspace ? `<p class="small"><code>${esc(worker.workspace)}</code></p>` : ''}
+    ${worker.commit ? `<p class="small">提交 <code>${esc(worker.commit)}</code></p>` : ''}
+    ${worker.session ? `<details><summary>会话记录</summary><p><code>${esc(worker.session)}</code></p>
+      ${activity.map(e => `<p><strong>${esc(e.type)}</strong> · ${esc(datetime(e.created))}<br>${esc(String(e.data?.text || e.data?.name || e.data?.reason?.kind || '').slice(0,2000))}</p>`).join('') || '<p>暂无原生活动</p>'}</details>` : ''}
+    ${retry ? btn('parallel-retry','安排续跑','play','ghost',`data-task="${task.id}"`) : ''}`;
+}
+function configureParallel() {
+  const p = current(), config = p.parallel_execution || {};
+  openModal('执行岗位 · 并行执行', `<p>每个工作板块使用独立 Git 工作区和可续跑的原生会话，执行主会话负责安排。</p>
+    <label class="checkbox-label"><input type="checkbox" name="enabled" ${config.enabled ? 'checked' : ''}>启用并行执行</label>
+    ${field('同时运行的工作会话', `<input name="limit" type="number" min="1" max="4" required value="${config.limit || 2}">`)}
+    ${formActions('保存')}`, async form => {
+    const values = new FormData(form);
+    await mutate('parallel_configure',{enabled:values.has('enabled'),limit:Number(values.get('limit'))});
+    closeModal();
+  });
+}
+async function parallelOperation(operation, args = {}) {
+  const result = await request('/api/runtime/parallel',{method:'POST',
+    headers:{'Content-Type':'application/json','X-Relay-Client':'panel'},
+    body:JSON.stringify({project_id:current().id,operation,...args})});
+  state.runtime = (await request('/api/state')).runtime;
+  return result;
+}
+function parallelIntegration() {
+  const p = current();
+  const workers = parallelWorkers(p).filter(w => w.status === 'review' && p.tasks.some(t => t.id === w.task && t.status === 'done' && !t.archived));
+  const previous = (state.runtime?.parallel_integrations || []).filter(item => item.project === p.id && item.status === 'ready');
+  openModal('并行成果合入', `${p.parallel_summary ? `<p>${esc(p.parallel_summary)}</p>` : ''}
+    ${workers.map(w => `<label class="checkbox-label"><input type="checkbox" name="task_ids" value="${esc(w.task)}">${esc(w.title)}</label>`).join('') || '<p>暂无通过核验的板块。</p>'}
+    ${previous.map(item => btn('parallel-candidate','查看已有候选','layers','ghost',`data-candidate="${esc(item.id)}"`)).join('')}
+    ${workers.length ? formActions('生成合入候选') : ''}`, workers.length ? async form => {
+    const result = await parallelOperation('prepare',{task_ids:new FormData(form).getAll('task_ids')});
+    showParallelCandidate(result);
+  } : null);
+}
+function showParallelCandidate(candidate) {
+  openModal(candidate.status === 'blocked' ? '合入候选受阻' : '确认合入项目分支',
+    `<p>目标分支 <strong>${esc(candidate.branch)}</strong></p>
+    <ol>${candidate.tasks.map(t=>`<li>${esc(t.title)} · <code>${esc(t.commit.slice(0,12))}</code></li>`).join('')}</ol>
+    <pre>${esc(candidate.diff || candidate.detail || '')}</pre>
+    ${candidate.status === 'ready' ? formActions('确认合入') : ''}`,candidate.status === 'ready' ? async () => {
+    await parallelOperation('apply',{candidate_id:candidate.id,confirm:true});
+    closeModal();
+    render();
+    toast('已合入项目分支。');
+  } : null,true);
 }
 function acceptance(taskId, approved) {
   openModal(approved ? '确认核验通过' : '交回负责人返修', `${field('核验依据',textarea('evidence',approved ? '填写你实际检查过的结果、命令或交付依据。' : '填写具体未通过项与返修要求。','','required maxlength="10000"'))}${formActions(approved ? '确认通过' : '交回返修')}`,async form => {
@@ -652,6 +931,7 @@ async function connectionRequest(path, body) {
 }
 let connectionPlan;
 async function connect(agentId, remove = false) {
+  showConnections();
   const a = member(agentId);
   openModal(remove ? '撤销应用接入' : `连接 ${a.name}`, '<p class="modal-lead">正在自动检测应用配置…</p>');
   const loadingId=String(performance.now());modal.dataset.connectionLoading=loadingId;
@@ -659,7 +939,7 @@ async function connect(agentId, remove = false) {
     connectionPlan = await connectionRequest('prepare',{agent_id:agentId,remove});
     if (!modal.open || modal.dataset.connectionLoading!==loadingId) return;
     const config = await request(`/api/config?agent=${encodeURIComponent(agentId)}`);
-    openModal(remove ? '撤销应用接入' : `连接 ${a.name}`,`<div class="connect-identity">${appIcon(a.id)}<div><strong>${esc(a.name)}</strong><p>${connectionPlan.detected ? '已检测到本机应用配置' : '将为应用建立接入配置'}</p></div></div><div class="connect-stages"><span class="done">① 检测应用</span><span class="line"></span><span>② 你的授权</span><span class="line"></span><span>③ 应用确认</span></div><p class="modal-lead">${remove ? '移除此成员的协作入口。其他插件和工具配置会保留，并备份当前配置。' : '允许此成员通过本地协作工具参与任务。面板会自动完成配置，你无需复制代码或填写参数。'}</p>${remove ? '' : `<div class="permissions">${connectionPlan.permissions.map((line,j) => `<div class="permission">${icon(['tasks','chat','link'][j])}<span>${esc(line)}</span></div>`).join('')}</div>`}${!remove && !current().demo && current().workspace && ['codex','dsh'].includes(a.app) ? '<label class="checkbox-label launch-consent"><input type="checkbox" id="native-project-after-connect" checked>为当前项目自动创建并绑定原生工作会话</label>' : ''}${!remove && a.app!=='codex' && connectionPlan.launch_available ? '<label class="checkbox-label launch-consent"><input type="checkbox" id="launch-after-connect" checked>配置后打开对应的本地应用</label>' : ''}<button type="button" class="btn primary full" data-action="authorize-connect">${icon(remove ? 'close' : 'link')}${remove ? '确认撤销接入' : a.setup?.configured ? '授权更新连接' : '授权并连接'}</button><p class="connect-foot">${esc(connectionPlan.notice)}</p>${a.setup?.configured && !remove ? btn('disconnect','撤销此成员接入','','ghost full',`data-agent="${a.id}"`) : ''}<details class="advanced"><summary>高级详情</summary><p class="config-path">配置位置：${esc(connectionPlan.path)}</p><pre class="config" id="bridge-config">${esc(JSON.stringify(config,null,2))}</pre><div class="row">${btn('copy-config','复制配置参考','copy')}${btn('copy-kickoff','复制会话说明','file','',`data-agent="${a.id}"`)}</div></details>`);
+    openModal(remove ? '撤销应用接入' : `连接 ${a.name}`,`<div class="connect-identity">${appIcon(a.id)}<div><strong>${esc(a.name)}</strong><p>${connectionPlan.detected ? '已检测到本机应用配置' : '将为应用建立接入配置'}</p></div></div><div class="connect-stages"><span class="done">① 检测应用</span><span class="line"></span><span>② 你的授权</span><span class="line"></span><span>③ 应用确认</span></div><p class="modal-lead">${remove ? '移除此成员的协作入口。其他插件和工具配置会保留，并备份当前配置。' : '允许此成员通过本地协作工具参与任务。面板会自动完成配置，你无需复制代码或填写参数。'}</p>${remove ? '' : `<div class="permissions">${connectionPlan.permissions.map((line,j) => `<div class="permission">${icon(['tasks','chat','link'][j])}<span>${esc(line)}</span></div>`).join('')}</div>`}${!remove && a.app!=='codex' && connectionPlan.launch_available ? '<label class="checkbox-label launch-consent"><input type="checkbox" id="launch-after-connect" checked>配置后打开对应的本地应用</label>' : ''}<button type="button" class="btn primary full" data-action="authorize-connect">${icon(remove ? 'close' : 'link')}${remove ? '确认撤销接入' : a.setup?.configured ? '授权更新连接' : '授权并连接'}</button><p class="connect-foot">${esc(connectionPlan.notice)}</p>${a.setup?.configured && !remove ? btn('disconnect','撤销此成员接入','','ghost full',`data-agent="${a.id}"`) : ''}<details class="advanced"><summary>高级详情</summary><p class="config-path">配置位置：${esc(connectionPlan.path)}</p><pre class="config" id="bridge-config">${esc(JSON.stringify(config,null,2))}</pre><div class="row">${btn('copy-config','复制配置参考','copy')}${btn('copy-kickoff','复制会话说明','file','',`data-agent="${a.id}"`)}</div></details>`);
     modal.dataset.connectionAgent=agentId;
   } catch(error) {
     if (modal.open && modal.dataset.connectionLoading===loadingId) openModal('暂时无法自动接入',`<p class="modal-lead">${esc(error.message)}</p><div class="form-actions">${btn('close-modal','知道了')}</div>`);
@@ -668,20 +948,22 @@ async function connect(agentId, remove = false) {
 async function authorizeConnect(el) {
   if (!connectionPlan) return;
   const launch=!!$('#launch-after-connect')?.checked;
-  const project=$('#native-project-after-connect')?.checked ? current().id : null;
   el.disabled=true;el.textContent='正在配置，请稍候…';
   try {
-    const result=await connectionRequest('commit',{plan_id:connectionPlan.plan_id,consent:true,project_id:project});
+    const result=await connectionRequest('commit',{plan_id:connectionPlan.plan_id,consent:true});
     let opened=false;
-    if(result.configured && launch) {try {const openedResult=await request('/api/application/open',{method:'POST',headers:{'Content-Type':'application/json','X-Relay-Client':'panel'},body:JSON.stringify({agent_id:result.agent_id})});opened=openedResult.opened;} catch(error) {toast(error.message,true);}}
+    let launchNotice='';
+    if(result.configured && launch) {
+      try {
+        const openedResult=await request('/api/application/open',{method:'POST',headers:{'Content-Type':'application/json','X-Relay-Client':'panel'},body:JSON.stringify({agent_id:result.agent_id})});
+        opened=openedResult.opened;
+        if(!opened) launchNotice=openedResult.notice || '请手动打开原应用。';
+      } catch(error) {launchNotice=error.message;}
+    }
     state=await request('/api/state');render();
-    openModal(result.configured ? '接入状态' : '已撤销接入',`<div class="connect-result">${icon('check')}<h3 id="connection-status">${result.configured ? '配置已写入，等待原应用加载工具' : '接入配置已撤销'}</h3><p>${result.configured ? (opened ? '已请求打开本地应用。' : '')+'请在原应用重新加载协作工具；面板会分别显示工具调用、原生 Agent 在线和项目会话绑定状态。' : '此成员已停止通过面板接收和提交工作。应用重新加载后移除工具。'}</p>${btn('close-modal','完成','','primary')}</div>`);
+    openModal(result.configured ? '接入状态' : '已撤销接入',`<div class="connect-result">${icon('check')}<h3 id="connection-status">${result.configured ? '配置已写入，等待原应用加载工具' : '接入配置已撤销'}</h3><p>${result.configured ? (opened ? '已请求打开本地应用。' : '')+'请在原应用重新加载协作工具。可在私密工单或项目内选择工作会话。' : '此成员已停止通过面板接收和提交工作。应用重新加载后移除工具。'}</p>${launchNotice?`<p class="native-error" role="status">${esc(launchNotice)}</p>`:''}${btn('close-modal','完成','','primary')}</div>`);
     if(result.configured) {
       modal.dataset.connectionAgent=result.agent_id;
-      if(result.native_session) {
-        modal.dataset.connectionProject=project;
-        $('#connection-status').textContent='连接已登记，正在自动创建或绑定项目会话';
-      }
     }
   } catch(error) {
     toast(error.message,true);el.disabled=false;el.textContent='重新授权';
@@ -709,6 +991,7 @@ function saveChat() {
 }
 function chooseProject(id) {
   ui.project = id; ui.issue = null; ui.chat = false; ui.page = 'overview';
+  if (current()?.discussion) { ui.chat=true; ui.chatMode='project'; }
   localStorage.setItem('relay.project',id); saveChat(); render();
   if ($('.canvas')) $('.canvas').scrollTop = 0;
 }
@@ -725,6 +1008,7 @@ function openIssue(id) {
 // everything that was never scrolled into view, and each issue keeps its own.
 let settling = false;
 async function settleMentions() {
+  if (isGlobalPage()) return;
   const p = current(); const t = currentThread(p);
   if (!p || !t || !ui.chat || settling) return;
   // A background tab, or a thread that is not the open one, must not clear a
@@ -857,7 +1141,419 @@ function openStages() {
     : '';
   openModal(`阶段汇总记录 · ${p.title}`, `<div class="small muted">共 ${stages.length} 条；下面是全部历史，不只是最近几条。</div>${gap}${rows}`);
 }
+function privateRequest(body) {
+  return request('/api/private', {method:'POST', headers:{'Content-Type':'application/json','X-Relay-Client':'panel'}, body:JSON.stringify(body)});
+}
+
+async function changePrivateDesk(body) {
+  await privateRequest(body);
+  state = await request('/api/state');
+  if (modal.open) closeModal();
+  render();
+  if (body.operation === 'bind') toast('主管已绑定，可以在 DSH 原对话中派单。');
+}
+
+const privateDeskLabel = 'DSH 私密工单';
+
+function codexSelectionText(selection) {
+  return [selection?.model || '原生默认模型', '思考强度 · ' + (selection?.reasoningEffort || '默认')].map(esc).join('　');
+}
+
+function codexOrderText(info) {
+  const model = info.selection?.model || info.model;
+  const reasoningEffort = info.selection?.reasoningEffort || info.effort;
+  return codexSelectionText({model, reasoningEffort});
+}
+
+function privateCodexSettings(el) {
+  const {binding, request:requestId} = el.dataset;
+  const desk = state.private_desks.find(d=>d.binding===binding);
+  const draft = desk?.pending.find(item=>item.request===requestId);
+  if (!desk || (requestId && !draft)) return privateDesk();
+  const selection = draft?.selection ?? desk.codexDefault;
+  const hint = draft ? '只用于这张工单及其返修，保存后仍需确认派发。' : '用于本主管的新工单，可在每次授权前单独调整。';
+  openModelForm(draft ? '本单 Codex 模型与思考强度' : 'Codex 默认模型与思考强度',
+    `<p class="modal-lead">${hint} 选择模型后可设置该模型支持的思考强度。</p>`,
+    '保存设置', () => ['codex'], selection?.model ? {codex:selection} : {},
+    async (_, models) => changePrivateDesk({operation:'codex-settings', binding, request:requestId, selection:models.codex || {}}),
+    () => privateRequest({operation:'codex-catalog'}));
+  modal.querySelector('[data-model-catalog="codex"]')?.click();
+}
+
+function privateAgSettings(el) {
+  const {binding, request:requestId} = el.dataset;
+  const desk = state.private_desks.find(d=>d.binding === binding);
+  const draft = desk?.pending.find(item=>item.request === requestId);
+  if (!desk || (requestId && !draft)) return privateDesk();
+  const currentModel = draft ? draft.model : desk.agDefault;
+  openModal(draft ? '本单 Antigravity 模型与思考强度' : 'Antigravity 默认模型与思考强度',
+    `<p class="modal-lead">${draft ? '本单和返修沿用所选模型及档位。保存后仍需确认派发。' : '用于这条主管对话今后的 Antigravity 工单，每张单仍可以调整。'}</p>
+     <input type="hidden" name="model" value="${esc(currentModel || '')}">
+     ${field('模型', `<select name="agFamily" class="input" ${draft?'required':''}><option value="">${draft?'选择模型':'每张工单单独选择'}</option></select>`)}
+     ${field('思考强度', `<select name="agEffort" class="input" disabled><option value="">先选择模型</option></select>`)}
+     <div class="row">${btn('private-open-ag','打开 Antigravity','external')}${btn('private-ag-load','刷新模型列表')}</div>
+     <p class="small muted">刷新直接读取桌面账号的可用目录，不打开窗口、不切模型、不发送消息。</p>
+     <p class="muted" data-ag-status role="status"></p>${formActions('保存设置')}`,
+    form=>changePrivateDesk({operation:'ag-settings',binding,request:requestId,
+      selection:{model:new FormData(form).get('model')}}));
+  modal.querySelector('[data-action="private-ag-load"]')?.click();
+}
+
+async function loadPrivateAg(el) {
+  const family = modal.querySelector('[name="agFamily"]');
+  const effort = modal.querySelector('[name="agEffort"]');
+  const selected = modal.querySelector('[name="model"]');
+  const status = modal.querySelector('[data-ag-status]');
+  el.disabled = true;
+  status.textContent = '正在读取 Antigravity 账号可用模型…';
+  try {
+    const {models} = await privateRequest({operation:'ag-catalog'});
+    if (!family.isConnected) return;
+    const saved = selected.value;
+    const groups = new Map();
+    for (const item of models) {
+      const key = item.family || item.model;
+      if (!groups.has(key)) groups.set(key, {label:item.familyLabel || item.label || item.model,items:[]});
+      groups.get(key).items.push(item);
+    }
+    family.length = 1;
+    for (const [key, group] of groups) family.add(new Option(group.label,key));
+    const renderEfforts = (variant = '') => {
+      const items = groups.get(family.value)?.items || [];
+      effort.replaceChildren(new Option(items.length ? '选择思考强度' : '先选择模型',''));
+      effort.disabled = !items.length;
+      effort.required = Boolean(items.length);
+      for (const item of items) effort.add(new Option(item.effortLabel || '该模型无单独档位', item.model));
+      effort.value = items.some(x=>x.model === variant) ? variant : (items.length === 1 ? items[0].model : '');
+      selected.value = effort.value;
+    };
+    family.onchange = () => renderEfforts();
+    effort.onchange = () => { selected.value = effort.value; };
+    const choice = models.find(m=>m.model === saved);
+    family.value = choice ? (choice.family || choice.model) : '';
+    renderEfforts(choice?.model);
+    status.textContent = saved && !choice ? '原模型档位当前不可用，请重新选择。' : '';
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    el.disabled = false;
+  }
+}
+
+function markPrivateReviewed(el) {
+  const desk=state.private_desks.find(d=>d.binding===el.dataset.binding);
+  const order=desk?.orders.find(o=>o.id===el.dataset.order);
+  if (!order || order.status!=='uncertain') return privateDesk();
+  openModal('人工确认工单已完成',
+    '<p>只在 SR 记录你已经在原会话看过结果。保留原来的超时回执，不会发送消息或补做工单。</p>'
+    + formActions('标记为人工确认已完成'),
+    ()=>changePrivateDesk({operation:'mark-reviewed',binding:desk.binding,id:order.id,version:order.version}));
+}
+
+function retryPrivateOrder(el) {
+  const desk = state.private_desks.find(d=>d.binding===el.dataset.binding);
+  const order = desk?.orders.find(o=>o.id===el.dataset.order);
+  if (!order || order.status!=='uncertain') return privateDesk();
+  openModal('重新发送工单', '<p>旧请求的送达状态可能不确定。请先核对 Antigravity 或 Codex 里的原会话，确认可以新开一轮。旧回执会保留，文件也需要重新授权。Antigravity 会沿用本单已有会话，不会自动新建。</p>' + formActions('准备重新发送'),
+    () => changePrivateDesk({operation:'retry',binding:desk.binding,id:order.id,version:order.version}));
+}
+
+async function choosePrivateAgSession(el) {
+  const {binding,request:requestId}=el.dataset;
+  openModal('选择已有 Antigravity 会话','<p>正在读取专用项目中的会话…</p>');
+  try {
+    const result=await privateRequest({operation:'ag-sessions',binding,request:requestId});
+    if (!modal.open || modal.querySelector('#modal-title')?.textContent !== '选择已有 Antigravity 会话') return;
+    const rows=result.sessions || [];
+    if (!rows.some(x=>x.idle)) {
+      openModal('选择已有 Antigravity 会话','<p>没有可用的空闲会话。请在 Antigravity 打开你要用的专用项目会话，空闲后再试。SR 不会新建。</p>');
+      return;
+    }
+    const fmt=row=>[row.title,row.updated ? new Date(row.updated).toLocaleString() : '',row.id.slice(-8),row.idle?'':'执行中'].filter(Boolean).join(' · ');
+    const options=rows.map(row=>`<option value="${esc(row.id)}" ${row.idle?'':'disabled'}>${esc(fmt(row))}</option>`).join('');
+    openModal('选择已有 Antigravity 会话', '<p>本单的追问和重发将沿用该会话。会话保留原来的上下文，请选专用于本工单的对话。</p>'
+      + field('接收会话','<select class="input" name="conversation" required><option value="">请选择原有会话</option>'+options+'</select>')
+      + formActions('确认接收会话'), form=>changePrivateDesk({operation:'ag-session-select',binding,request:requestId,...Object.fromEntries(new FormData(form))}));
+  } catch (err) {
+    if (modal.open && modal.querySelector('#modal-title')?.textContent === '选择已有 Antigravity 会话')
+      openModal('选择已有 Antigravity 会话',`<p>${esc(err.message)}</p>`);
+  }
+}
+
+function approvePrivateFile(el) {
+  const {binding,request} = el.dataset;
+  const desk = state.private_desks.find(d=>d.binding===binding);
+  const draft = desk?.pending.find(item=>item.request===request);
+  if (!draft) return privateDesk();
+  const approval = {...el.dataset,selection:JSON.parse(el.dataset.selection),operation:'approve'};
+  const summary = draft.task.trim().split(/\r?\n/)[0];
+  const preview = Array.from(summary).slice(0,64).join('');
+  const files = draft.files || [];
+  const locked = Boolean(draft.retryFile);
+  const suggested = draft.retryFile || (files.length === 1 ? files[0] : '');
+  const accessMode = locked && draft.retryAccess === 'export' ? 'export' : 'inspect';
+  const choices = !locked && files.length > 1 ? `<div class="grant-choices">${files.map(path =>
+    `<button type="button" class="btn" data-file-choice="${esc(path)}">${esc(path)}</button>`).join('')}</div>` : '';
+  const fileHint = locked ? '重发固定使用原文件，只需核对。' :
+    suggested ? '已从工单带出，不用重新填写。' :
+    files.length ? '点上方任一文件即可带入；也可填工作区内的相对路径。' :
+    '填相对路径即可，例如 tools/out/example.png。若不需要读文件，请取消并选「仅派发文本」。';
+  openModal(locked ? '核对原文件并重新授权' : '授权本单使用文件', `
+    <div class="grant-member">${appIcon(draft.worker,true)}<strong>${esc(name(draft.worker))}</strong>
+      <span>${draft.worker==='codex' ? codexSelectionText(approval.selection) : esc(draft.modelLabel || draft.model)}</span></div>
+    ${draft.agSession ? '<div class="grant-scope">接收会话：' + esc(draft.agSessionTitle || draft.agSession.slice(-8)) + '</div>' : ''}
+    <div class="grant-task">${esc(preview)}${summary.length>preview.length?'…':''}
+      ${draft.task.trim()!==preview ? `<details><summary>查看工单全文</summary><pre tabindex="0">${esc(draft.task)}</pre></details>` : ''}</div>
+    ${choices}
+    ${field('来源文件（相对工作区）', input('file','例如 tools/out/example.png',suggested,
+      'required autocomplete="off"' + (locked ? ' readonly' : '')), fileHint)}
+    ${locked ?
+      `<input type="hidden" name="access" value="${accessMode}"><div class="grant-scope">沿用原授权：<strong>${accessMode==='export'?'读取副本并交付新文件':'只读副本，仅回复文字'}</strong>。重发不能改变权限。</div>` :
+      field('返回方式','<select class="input" name="access"><option value="inspect">只读副本，仅回复文字</option><option value="export">读取副本，交付新文件给 DSH</option></select>')}
+    <div class="grant-scope" data-inspect-help>只读不需要输出路径，也不会交付文件。</div>
+    <div class="grant-scope" data-export-help hidden>执行者在临时目录生成同格式文件，交给 DSH 验收。无需填写输出路径，不会自动覆盖原件。原应用不支持时将报告失败。</div>
+    <div class="grant-scope">SR 只转交匿名副本路径。原文件内容及元数据仍可见，普通原生会话可能访问其他目录，请检查敏感信息。</div><details class="grant-scope"><summary>查看主管工作区</summary><div class="grant-workspace"><code>${esc(desk.workspace)}</code></div></details>
+    ${formActions('授权只读并派发')}`, form=>changePrivateDesk({...approval,workspace:desk.workspace,...Object.fromEntries(new FormData(form))}),true);
+  const fileInput=modal.querySelector('[name="file"]');
+  const access=modal.querySelector('[name="access"]');
+  function updateGrant() {
+    const exporting=access.value==='export';
+    modal.querySelector('[data-export-help]').hidden=!exporting;
+    modal.querySelector('[data-inspect-help]').hidden=exporting;
+    modal.querySelector('button[type="submit"]').textContent=exporting?'授权交付副本并派发':'授权只读并派发';
+  }
+  if (!locked) {
+    access.onchange=updateGrant;
+    fileInput.oninput=()=>{access.value='inspect';updateGrant();};
+    for (const choice of modal.querySelectorAll('[data-file-choice]')) {
+      choice.onclick=()=>{fileInput.value=choice.dataset.fileChoice;fileInput.oninput();fileInput.focus();};
+    }
+  }
+  updateGrant();
+}
+
+async function privateHandoff(el) {
+  const {binding, order:id, request:requestId} = el.dataset;
+  const desk = state.private_desks.find(d=>d.binding === binding);
+  const source = requestId ? desk?.pending.find(item=>item.request === requestId) : desk?.orders.find(item=>item.id === id);
+  if (!source) return privateDesk();
+  const target = source.worker === 'codex' ? 'antigravity' : 'codex';
+  const detail = requestId ? null : await privateRequest({operation:'detail',binding,id});
+  if (detail && detail.version !== source.version) throw new Error('工单已更新，请刷新后重试。');
+  const task = detail ? detail.history.at(-1)?.task || '' : source.task;
+  const reply = detail?.history.at(-1)?.result;
+  openModal('更换执行者', `
+    <div class="row">${appIcon(source.worker)}<strong>${esc(name(source.worker))}</strong> → ${appIcon(target)}<strong>${esc(name(target))}</strong></div>
+    <p class="modal-lead">只交接一个匿名步骤，最多 320 字、4 行。去掉背景、用途和项目名。生成交接单后可选模型，确认派发时才切换。</p>
+    ${reply ? `<details><summary>查看原执行者最近的回执（仅供参考）</summary><pre class="handoff-result">${esc(reply)}</pre></details>` : ''}
+    ${field('交接内容',textarea('task','填写脱敏后的任务和进度',task,'rows="5" required maxlength="320"'))}
+    ${formActions('生成交接单')}`, form=>changePrivateDesk({operation:'handoff',binding,id,request:requestId,
+      version:source.version,worker:target,task:new FormData(form).get('task')}));
+}
+
+function privateBadge() {
+  const count = (state.private_desks || []).reduce((n,d) => n + d.pending.filter(p=>!p.returnState).length, 0);
+  return count ? `<b class="count mention">${count}</b>` : '';
+}
+
+function privateSessionOptions(sessions) {
+  const titles = sessions.map(sessionTitle);
+  const labels = sessions.map((s,i) => {
+    const title = titles[i];
+    if (title !== '未命名会话' && titles.indexOf(title) === titles.lastIndexOf(title)) return title;
+    const folder = workspaceKey(s.workspace).split('/').pop();
+    return [title, folder, s.createdAt && datetime(s.createdAt)].filter(Boolean).join(' · ');
+  });
+  return sessions.map((s,i) => {
+    const label = labels[i];
+    const suffix = labels.indexOf(label) !== labels.lastIndexOf(label) ? ' · 对话 ' + (i+1) : '';
+    return `<option value="${esc(s.id)}">${esc(label + suffix)}</option>`;
+  }).join('');
+}
+
+function privateDesk() {
+  if (modal.open) closeModal();
+  ui.page = 'private';
+  render();
+  if ($('.canvas')) $('.canvas').scrollTop = 0;
+}
+
+function returnStatus(d,draft,host,online) {
+  const phase=draft.returnState;
+  const message=phase==='queued' ? (!online ? '等待原 DSH 主管上线' :
+    !host.private_returns ? '等待新版 DSH 插件连接，请重新加载插件' : '等待 DSH 空闲后领取') :
+    phase==='claimed' ? 'DSH 已领取，等待发送确认' : '已通知 DSH，等待提交匿名子任务';
+  return `<div><strong>${message}</strong>
+    <p>原单已暂停派发。拆解后仍需你确认。</p>
+    <details><summary>查看退回原文</summary><pre>${esc(draft.task)}</pre></details>
+    ${btn('private-return-cancel','撤回并恢复原单','','',`data-binding="${esc(d.binding)}" data-request="${esc(draft.request)}"`)}
+  </div>`;
+}
+
+function privateDeskPage() {
+  const desks = state.private_desks || [];
+  const host = state.runtime?.hosts?.find(h => h.agent === 'deepseek' && h.online);
+  const deskTitle = d => sessionTitle(host?.sessions.find(s => s.id === d.session) || {title:d.name,id:d.session});
+  const labels = {running:'执行中', answered:'已回复', uncertain:'执行结果待核实', reviewed:'人工确认已完成'};
+  const rows = desks.map(d => {
+    const online = host?.private_orders && host.sessions.some(s => s.id === d.session);
+    const count = status => d.orders.filter(o => o.status === status).length;
+    return `<section class="private-desk">
+    <span class="muted">已绑定主管 · ${online ? '在线' : '等待连接'}</span>
+    <h3>${esc(deskTitle(d))}</h3>
+    ${btn('private-end','解除绑定','','ghost',`data-binding="${esc(d.binding)}"`)}
+    <p class="desk-counts">待确认 ${d.pending.filter(p=>!p.returnState).length}　退回中 ${d.pending.filter(p=>p.returnState).length}　执行中 ${count('running')}　已回复 ${count('answered')}${count('uncertain') ? '　待核实 '+count('uncertain') : ''}</p>
+    <div class="private-model"><strong>Codex · 独立原生对话</strong>
+      <p>${codexSelectionText(d.codexDefault)}</p>
+      ${btn('private-model','设置模型与思考强度','edit','',`data-binding="${esc(d.binding)}"`)}
+    </div>
+    <div class="private-model"><strong>Antigravity · 指定已有会话</strong>
+      <p>${esc(d.agDefaultLabel || d.agDefault || '每张工单单独选择模型')}</p>
+      ${btn('private-ag','设置模型与思考强度','edit','',`data-binding="${esc(d.binding)}"`)}
+    </div>
+    ${online ? '' : '<p>请在 DSH 打开上方主管对话，等待插件连接。</p>'}
+    ${d.pending.map(draft => draft.returnState ? returnStatus(d,draft,host,online) : `<div>
+      <strong>${draft.retry ? '重新发送 · 待确认' : draft.resubmitted ? 'DSH 已拆解 · 待确认' : draft.operation === 'new' ? '新工单' : '交接待确认'} · ${draft.worker === 'codex' ? 'Codex' : 'Antigravity'}</strong>
+      <div class="return-tools">
+        ${draft.privacyBlocked ? '<span>触发隐私保护，未派发</span>' : ''}
+        ${btn('private-return','退回 DSH 拆解','chat',draft.privacyBlocked?'primary':'',`data-binding="${esc(d.binding)}" data-request="${esc(draft.request)}"`)}
+        ${btn('private-revise','精简子任务','edit','',`data-binding="${esc(d.binding)}" data-request="${esc(draft.request)}"`)}
+      </div>
+      ${draft.privacyBlocked ? `<details><summary>查看原工单（${esc(draft.task.length)} 字）</summary><pre>${esc(draft.task)}</pre></details>` : `
+      ${btn('private-handoff','更换执行者','users','',`data-binding="${esc(d.binding)}" data-order="${esc(draft.id)}" data-request="${esc(draft.request)}"`)}
+      <pre>${esc(draft.task)}</pre>
+      ${draft.worker === 'codex' ? `<section class="private-model">
+        <p>${codexSelectionText(draft.selection ?? d.codexDefault)}</p>
+        ${btn('private-model','更改本单模型与思考强度','edit','',`data-binding="${esc(d.binding)}" data-request="${esc(draft.request)}"`)}
+      </section>` : `<section class="private-model"><p>${esc(draft.modelLabel || draft.model || '请先选择 Antigravity 模型')}</p>
+        ${btn('private-ag','选择本单模型与思考强度','edit','',`data-binding="${esc(d.binding)}" data-request="${esc(draft.request)}"`)}
+        <p>${draft.agSession ? '接收会话：'+esc(draft.agSessionTitle || draft.agSession.slice(-8)) : '派发前请选择已有会话。SR 不会新建。'}</p>
+        ${draft.agSessionLocked ? '<span>重发沿用原会话</span>' : btn('private-ag-session',draft.agSession?'更换接收会话':'选择已有会话','chat','',`data-binding="${esc(d.binding)}" data-request="${esc(draft.request)}"`)}
+      </section>`}
+      <p>请核对上面的子任务是否泄露项目用途。默认仅交付文本。确认后允许本单追问和返修。已发出的请求可能继续运行。</p>${draft.retryFile ? '<p>本次重新发送须再次授权原文件和原权限。</p>' : ''}
+      ${btn('private-file','授权文件或媒体…','file','',`data-binding="${esc(d.binding)}" data-request="${esc(draft.request)}" data-worker="${draft.worker}" data-model="${esc(draft.model)}" data-conversation="${esc(draft.agSession || '')}" data-selection="${esc(JSON.stringify(draft.selection ?? d.codexDefault ?? {}))}" ${draft.worker==='antigravity' && (!draft.agSession || !draft.model?.startsWith('desktop-model:'))?'disabled':''}`)}
+      ${draft.retryFile ? '' : btn('private-approve',draft.retry ? '确认重新发送' : draft.operation === 'replace' ? '确认交接并派发' : '仅派发文本','check','primary',`data-binding="${esc(d.binding)}" data-request="${esc(draft.request)}" data-worker="${draft.worker}" data-model="${esc(draft.model)}" data-conversation="${esc(draft.agSession || '')}" data-selection="${esc(JSON.stringify(draft.selection ?? d.codexDefault ?? {}))}" ${draft.worker==='antigravity' && (!draft.model || !draft.agSession)?'disabled':''}`)}
+      `}
+      ${btn('private-reject','拒绝','','',`data-binding="${esc(d.binding)}" data-request="${esc(draft.request)}"`)}
+    </div>`).join('')}
+    ${d.orders.map(o => `<div><span>${o.worker === 'codex' ? 'Codex' : 'Antigravity'} · ${labels[o.status]} · 第 ${o.version} 轮</span>
+      ${btn('private-end','结束工单','','ghost',`data-binding="${esc(d.binding)}" data-order="${esc(o.id)}"`)}
+      ${d.pending.some(item=>item.id===o.id) ? '<span class="badge">等待交接确认</span>' : o.status==='reviewed' ? '' : btn('private-handoff','更换执行者','users','',`data-binding="${esc(d.binding)}" data-order="${esc(o.id)}"`)}
+      ${o.status === 'uncertain' && !d.pending.some(item=>item.id===o.id) ? btn('private-retry','重新发送','play','',`data-binding="${esc(d.binding)}" data-order="${esc(o.id)}"`) : ''}
+      ${o.status === 'uncertain' && !d.pending.some(item=>item.id===o.id) ? btn('private-mark-reviewed','标记为人工确认已完成','check','',`data-binding="${esc(d.binding)}" data-order="${esc(o.id)}"`) : ''}
+      <p>${esc(o.title)}</p>
+      ${o.worker === 'antigravity' && o.status === 'running' ? '<p>正在等原会话回执，最多 15 分钟；不会自动重发。</p>' : ''}
+      ${o.worker === 'antigravity' ? `<p>${esc(o.modelLabel || o.model)}</p>` : ''}
+      ${o.worker === 'codex' && o.codex?.selection ? `<p>${esc(o.codex.title || '准备原生会话')} · ${codexOrderText(o.codex)}</p>` : ''}
+      ${btn('private-detail','查看工单与回复','','ghost',`data-binding="${esc(d.binding)}" data-order="${esc(o.id)}"`)}
+      </div>`).join('') || (d.pending.length ? '' : '<p>还没有工单。在这条 DSH 对话里指定执行者，提交后在这里确认。</p>')}
+  </section>`;
+  }).join('');
+  return `<section class="page private-page">
+    <div class="section-heading">
+      <div><h1>DSH 私密工单</h1><p>每条主管对话独立管理工单和模型设置。</p></div>
+      <div class="row">${btn('private-refresh','刷新状态','','ghost')}
+      ${btn('private-add',desks.length ? '另绑对话' : '绑定主管','plus','primary')}</div>
+    </div>
+    <div class="desk-layout">
+      <div class="desk-list">${rows || `<section class="private-desk"><h3>选择 DSH 主管对话</h3>
+        <p>打开 DSH 中用于沟通需求的对话，再点右上角「绑定主管」。</p>
+        ${!host ? btn('nav','管理应用连接','link','', 'data-page="members"') : ''}</section>`}</div>
+      <aside class="desk-guide"><strong>从 DSH 发起工单</strong>
+        <p>在主管对话里说明需求并指定执行者。工单执行中也能点击「更换执行者」，核对交接内容后确认派发。</p>
+        ${desks.length ? ['Codex','Antigravity'].map(worker=>btn('private-copy','复制 '+worker+' 派单指令','copy','full',`data-worker="${worker}"`)).join('') : ''}
+      </aside>
+    </div>
+  </section>`;
+}
+
+function bindPrivateDesk() {
+  const host = state.runtime?.hosts?.find(h => h.agent === 'deepseek' && h.online);
+  const desks = state.private_desks || [];
+  const sessions = host?.private_orders ? host.sessions.filter(s => s.workspace &&
+    !desks.some(d => d.session === s.id) && !state.runtime.bindings.some(b => b.session === s.id)) : [];
+  const hint = !host ? '请在成员与分工中接入 DSH 并打开主管对话。'
+    : !host.private_orders ? (host.source?.startsWith('DSH 工单加载失败') ? host.source : 'DSH 已连接，私密工单插件尚未就绪。请在 DSH 完全退出并重开后点击「刷新对话」。')
+    : '请在 DSH 中打开一条独立的主对话。';
+  const picker = sessions.length ? field('绑定 DSH 主管对话',
+    `<select class="input" name="session" required><option value="">选择对话</option>${privateSessionOptions(sessions)}</select>`) + formActions('绑定主管')
+     : `<p class="muted">${esc(hint)}</p><button type="button" class="btn primary" disabled>绑定主管</button>`;
+  openModal('绑定 DSH 主管', `<p>选择你日常沟通需求的 DSH 对话。绑定后，工单会在 SR 等待你确认。</p>
+    <div class="row">${btn('private-add','刷新对话','','ghost')}</div>${picker}`,
+    sessions.length ? form => changePrivateDesk({operation:'bind',session:new FormData(form).get('session')}) : null);
+}
+
+function endPrivate(el) {
+  const desk = state.private_desks.find(d => d.binding === el.dataset.binding);
+  const order = desk?.orders.find(o => o.id === el.dataset.order);
+  if (!desk || (el.dataset.order && !order)) return privateDesk();
+  const label = order ? '结束工单' : '解除绑定并结束全部工单';
+  openModal(label, '<p>后续返修和回传将停止。已经送达原生应用的请求可能继续运行。</p>' + formActions(label),
+    () => changePrivateDesk({operation:order ? 'close' : 'unbind',binding:desk.binding,session:desk.session,
+      id:order?.id,version:order?.version}));
+}
+
 const actions = {
+  'private-ag':privateAgSettings,
+  'private-ag-session':choosePrivateAgSession,
+  'private-ag-load':loadPrivateAg,
+  'private-handoff':privateHandoff,
+  'private-retry':retryPrivateOrder,
+  'private-mark-reviewed':markPrivateReviewed,
+  'private-open-ag':async () => {
+    const result = await request('/api/application/open',{method:'POST',headers:{'Content-Type':'application/json','X-Relay-Client':'panel'},body:JSON.stringify({agent_id:'antigravity'})});
+    modal.querySelector('[data-ag-status]').textContent = result.opened ? '打开后请刷新模型列表。' : result.notice;
+  },
+  'private-detail':async el => {
+    const detail = await privateRequest({operation:'detail',binding:el.dataset.binding,id:el.dataset.order});
+    const info = detail.history[0]?.codex;
+    const files = [...(detail.prior || []).flatMap(p=>p.history), ...detail.history]
+      .flatMap(h=>h.artifacts || []);
+    openModal('工单与回复', `<section class="private-desk"><strong>${esc(detail.worker)}</strong>
+      ${info ? `<p>${codexOrderText(info)}</p>
+        ${info.thread ? `<p>原生对话 · ${esc(info.title)}</p>
+          ${btn('private-copy-thread','复制会话 ID','','',`data-thread="${esc(info.thread)}"`)}
+          ${btn('private-copy-thread','复制对话标题','','',`data-thread="${esc(info.title)}"`)}` : ''}`
+        : detail.worker === 'codex' ? '<p>旧版临时会话 · 回复保存在 SR</p>' : ''}
+      <p>普通原生会话可能读取本机其他目录。</p>
+      ${detail.history.at(-1)?.manualReviewedAt ? '<p>人工确认已完成。下方保留原自动回执，未重发。</p>' : ''}
+      ${detail.history.map(h=>`<div>发给执行者${h.file ? ' · 授权文件 '+esc(h.file) : ''}<pre>${esc(h.task)}</pre>执行回执<pre>${esc(h.result || '等待回复')}</pre></div>`).join('')}
+      ${(detail.prior || []).map(entry=>`<details><summary>交接前 · ${esc(name(entry.worker))} · 第 ${entry.version} 轮</summary>
+        ${entry.history.map(h=>`<pre>${esc(h.task)}</pre><pre>${esc(h.result || '交接时尚未收到回复')}</pre>`).join('')}</details>`).join('')}
+      ${files.length ? `<h3>可下载产物（未自动执行）</h3>
+        ${files.map((file,i)=>`<button type="button" data-private-download="${i}">下载 ${esc(file.name)}</button>`).join(' ')}` : ''}
+      ${btn('private-desk','返回工单')}</section>`);
+    for (const button of modal.querySelectorAll('[data-private-download]')) {
+      button.addEventListener('click', () => {
+        const file = files[Number(button.dataset.privateDownload)];
+        if (!file) return;
+        const url = URL.createObjectURL(new Blob([file.content], {type:'text/plain;charset=utf-8'}));
+        const link = document.createElement('a');
+        link.href = url; link.download = file.name; link.click();
+        setTimeout(()=>URL.revokeObjectURL(url), 1000);
+      });
+    }
+  },
+  'private-desk':() => privateDesk(),
+  'private-model':privateCodexSettings,
+  'private-copy-thread':el=>copy(el.dataset.thread),
+  'private-add':async () => {state = await request('/api/state'); bindPrivateDesk();},
+  'private-copy':el => copy(`请把刚才讨论的代码需求整理为一张私密工单，去掉工程名、真实路径、业务背景和敏感数据，只提供必要接口、模拟数据和验收要求。调用 relay_private_order 新建工单交给 ${el.dataset.worker}，等我在 SR 确认。收到结果后由你核验并向我汇报。`),
+  'private-file':approvePrivateFile,
+  'private-return':el=>changePrivateDesk({...el.dataset,operation:'return-to-dsh'}),
+  'private-return-cancel':el=>changePrivateDesk({...el.dataset,operation:'cancel-return'}),
+  'private-revise':el=>{
+    const {binding,request}=el.dataset;
+    const draft=state.private_desks.find(d=>d.binding===binding)?.pending.find(p=>p.request===request);
+    if (!draft) return privateDesk();
+    openModal('精简子任务',`<p>只保留一个操作、局部输入和返回格式。去掉项目名、目的和背景。最多 320 字、4 行。</p>
+      ${field('执行者将收到的内容',textarea('task','例如，将下列日期转换成 ISO 格式',draft.task,'rows="6" required'))}
+      ${formActions('保存并返回确认')}`,form=>changePrivateDesk({operation:'revise',binding,request,task:new FormData(form).get('task')}),true);
+  },
+  'private-approve':el=>changePrivateDesk({...el.dataset,selection:JSON.parse(el.dataset.selection),operation:'approve'}),
+  'private-reject':el=>changePrivateDesk({...el.dataset,operation:'reject'}),
+  'private-end':endPrivate,
+  'private-refresh':async () => {state = await request('/api/state'); privateDesk();},
   'close-project':closeProject,
   'settings-cleanup-preview':settingsCleanupPreview,
   'settings-refresh':refreshStorage,
@@ -881,7 +1577,8 @@ const actions = {
   'native-model':el=>chooseNativeModel(el.dataset.agent),
   'native-activity':el=>nativeActivity(el.dataset.agent),
   'choose-workspace':chooseWorkspace,'set-workspace':setWorkspace,
-  'new-project':newProject,'assign':assign,'new-task':() => newTask(), 'new-issue':newIssue,
+  'new-project':newProject,'new-discussion':newDiscussion,'confirm-discussion':confirmDiscussion,'assign':assign,'new-task':() => newTask(), 'new-issue':newIssue,
+  'load-discussion-antigravity':loadDiscussionAntigravity,
   'new-agent':() => agentForm(), 'edit-agent':el => agentForm(el.dataset.agent),
   'task-detail':el => taskDetail(el.dataset.task), 'edit-task':el => newTask(current().tasks.find(t => t.id === el.dataset.task)),
   'accept-task':el => acceptance(el.dataset.task,true), 'reject-task':el => acceptance(el.dataset.task,false),
@@ -905,7 +1602,35 @@ const actions = {
   'deliveries':() => {ui.page='deliveries';render();},
   'delivery-project':el => {ui.project=el.dataset.project;ui.issue=null;ui.chat=false;ui.page='deliveries';localStorage.setItem('relay.project',ui.project);render();},
   'project':el => chooseProject(el.dataset.project),
-  'dispatch':async () => {await mutate('dispatch');toast('任务已进入成员信箱，等待应用领取。');},
+  'parallel-configure':configureParallel,
+  'parallel-integrate':parallelIntegration,
+  'parallel-candidate':el=>showParallelCandidate(state.runtime.parallel_integrations.find(c=>c.id===el.dataset.candidate)),
+  'parallel-retry':el=>{
+    const worker = parallelWorkers(current()).find(w=>w.task===el.dataset.task);
+    openModal('安排板块续跑', `${field('补充指令',textarea('note','可说明本次需要继续处理的内容'))}
+      ${worker.status === 'uncertain' ? '<label class="checkbox-label"><input type="checkbox" name="idle" required>我已核对原生会话，确认可以续跑</label>' : ''}
+      ${formActions('交给主会话')}`,async form=>{
+      const values = new FormData(form);
+      await parallelOperation('retry',{task_id:worker.task,confirmed_idle:values.has('idle'),note:values.get('note')});
+      closeModal();
+      render();
+    });
+  },
+  'dispatch':async () => {
+    const p = current();
+    if (!p.parallel_execution?.enabled) {
+      await mutate('dispatch');
+      toast('任务已进入成员信箱，等待应用领取。');
+      return;
+    }
+    const pending = p.tasks.filter(t=>!t.dispatched&&!t.archived);
+    openModal('选择要派发的工作板块', `${pending.map(t=>`<label class="checkbox-label"><input type="checkbox" name="task_ids" value="${esc(t.id)}" checked>${esc(t.title)} · ${esc(name(t.owner))}</label>`).join('')}
+      ${formActions('确认派发')}`,async form=>{
+      await mutate('dispatch',{task_ids:new FormData(form).getAll('task_ids')});
+      closeModal();
+      toast('所选板块已进入派发队列。');
+    });
+  },
   'resolve':async el => {
     const i = current().issues.find(i => i.id === el.dataset.issue);
     await mutate('resolve',{issue_id:i.id,choice:ui.choices[i.id] || i.options[0]?.id});
@@ -918,8 +1643,9 @@ const actions = {
   'export':() => {const a=document.createElement('a');a.href=`/api/export?project=${encodeURIComponent(current().id)}`;a.download='stage-relay-report.md';a.click();},
   'popout':() => {const url=new URL(location.href);url.search=`?project=${current().id}&chat=popout&mode=${ui.chatMode}${ui.chatMode==='issue' && ui.issue ? `&issue=${ui.issue}` : ''}`;window.open(url.href,'_blank','noopener,noreferrer,width=620,height=850');},
   'back':() => {const url=new URL(location.href);url.search='';url.searchParams.set('project',current().id);location.href=url.href;},
+  'copy-antigravity-workspace':() => copy($('#antigravity-workspace').value),
   'copy-config':() => copy($('#bridge-config').textContent),
-  'copy-kickoff':el => copy(`你是 Stage Relay 成员 ${el.dataset.agent}（${name(el.dataset.agent)}）。请使用已登记的协作桥工具 relay_inbox 读取职责与任务，保留 cursor 并在每个工作阶段读取新消息。只执行分配给你的板块，在原应用中使用自己的工具；paused=true 时停止推进。进展通过 relay_report 汇报，完成后提交 review 和实际检查依据；遇到困难或新提案通过 relay_raise_issue 发起讨论，不代替用户决定。当前任务 ID：${current().id}。`),
+  'copy-kickoff':el => copy(`你是 Stage Relay 成员 ${el.dataset.agent}（${name(el.dataset.agent)}）。请使用已登记的协作桥工具 relay_inbox 读取职责与任务，保留 cursor 并在每个工作阶段读取新消息。只执行分配给你的板块，在原应用中使用自己的工具；paused=true 时停止推进。进展通过 relay_report 汇报，完成后提交 review 和实际检查依据；遇到困难或新提案通过 relay_raise_issue 发起讨论，不代替用户决定。`),
   'send':sendMessage,
   'attach':() => {const f=$('#attachment-input');f.accept='';f.click();},
   'attach-image':() => {const f=$('#attachment-input');f.accept='image/*';f.click();},
@@ -1008,7 +1734,7 @@ document.addEventListener('change',event => {
   }
 });
 document.addEventListener('keydown',event => {
-  if (event.key === 'Escape' && !event.isComposing && !modal.open && !ui.standalone) {ui.chat=false;saveChat();render();}
+  if (event.key === 'Escape' && !event.isComposing && !modal.open && !ui.standalone && !isGlobalPage()) {ui.chat=false;saveChat();render();}
   if (!event.isComposing && event.key === 'Enter' && (event.ctrlKey || event.metaKey) && event.target.id === 'chat-input') {event.preventDefault();sendMessage().catch(error => toast(error.message,true));}
 });
 $('#attachment-input').addEventListener('change',async event => {
@@ -1049,7 +1775,7 @@ function renderKey(value) {
 // buttons between pointerdown and click and made them look dead.
 function comparableState(data) {
   if (!data) return data;
-  if (ui.chat || !data.runtime || typeof data.runtime !== 'object') return data;
+  if ((ui.chat && !isGlobalPage()) || !data.runtime || typeof data.runtime !== 'object') return data;
   const runtime = {...data.runtime};
   delete runtime.activity;
   return {...data, runtime};
@@ -1060,12 +1786,27 @@ async function poll() {
   try {
     const next = await request('/api/state');
     const changed = !state || renderKey(comparableState(state)) !== renderKey(comparableState(next)) || ui.offline;
+    const deskKey = data => {
+      const host = data?.runtime?.hosts?.find(h=>h.agent==='deepseek');
+      return renderKey([data?.private_desks,host?.online,host?.private_orders,host?.private_returns,host?.sessions?.map(s=>[s.id,s.title])]);
+    };
+    const privateChanged = deskKey(state) !== deskKey(next);
     state = next;ui.offline = false;
+    if (privateChanged && modal.open) {
+      const title = $('#modal-title')?.textContent;
+      if (title === '绑定 DSH 主管' && !modal.querySelector('select')?.value) bindPrivateDesk();
+    }
     if (changed) {
       if (ui.composing || document.activeElement?.id === 'chat-input') ui.pendingRender = true;
       else { ui.pendingRender = false; try {render();} catch(error) {toast(`页面渲染出错：${error.message}`,true);} }
     }
-    if (modal.open && modal.dataset.connectionAgent && $('#connection-status')) {const agent=member(modal.dataset.connectionAgent);const bound=state.runtime?.bindings.some(b=>b.agent===modal.dataset.connectionAgent && b.project===modal.dataset.connectionProject);const host=state.runtime?.hosts?.find(h=>h.agent===modal.dataset.connectionAgent && h.online);const codexHost=state.codexNative?.find(h=>h.agent===modal.dataset.connectionAgent && h.connected);if(bound) $('#connection-status').textContent='已连接，并绑定项目原生工作会话';else if(codexHost) $('#connection-status').textContent='ChatGPT 内置 Codex 原生 Agent 已连接，等待项目工作会话';else if(host) $('#connection-status').textContent=`${host.app==='dsh'?'DSH':'原应用'}原生插件已在线，等待项目工作会话`;else if(agent?.last_seen) $('#connection-status').textContent='协作工具已收到调用，原生 Agent 尚未确认在线';}
+    if (modal.open && modal.dataset.connectionAgent && $('#connection-status')) {
+      const id = modal.dataset.connectionAgent;
+      const online = state.runtime?.hosts?.some(h=>h.agent===id && h.online)
+        || state.codexNative?.some(h=>h.agent===id && h.connected);
+      if (online) $('#connection-status').textContent='原生应用已连接';
+      else if (member(id)?.last_seen) $('#connection-status').textContent='协作工具已收到调用，原生 Agent 尚未确认在线';
+    }
   } catch {if (!ui.offline) {ui.offline=true;if (ui.composing || document.activeElement?.id === 'chat-input') ui.pendingRender=true;else {try {render();} catch(error) {toast(error.message,true);}}}}
   finally {ui.polling=false;}
 }
@@ -1080,11 +1821,13 @@ function bootMessage(error, override) {
 }
 try {
   state = await request('/api/state');
-  const p = current();ui.project=p.id;
-  localStorage.setItem('relay.project', ui.project);
+  const p = current();
+  if (!p && !ui.standalone && !isGlobalPage()) ui.page = 'private';
+  ui.project=p?.id || null;
+  if (p) localStorage.setItem('relay.project', ui.project);
   if (ui.issue && !currentIssue()) ui.issue = null;
   const remembered = localStorage.getItem('relay.chat');
-  if (!remembered && p.demo && !ui.issue) {ui.issue=p.issues[0]?.id;ui.chat=true;}
+  if (!remembered && p?.demo && !ui.issue) {ui.issue=p.issues[0]?.id;ui.chat=true;}
   if (ui.chat && ui.chatMode === 'issue' && !ui.issue) ui.chatMode = 'project';
   saveChat();
   render();setInterval(poll,2500);

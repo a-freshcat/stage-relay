@@ -1,4 +1,4 @@
-# Stage Relay 0.1.4 · 多 Agent 协作台（Codex + DSH）
+# Stage Relay 0.2.0 · 多 Agent 协作台（Codex + DSH）
 
 由你指定成员和职责，面板把工作交给原应用中的真实 Agent 执行。Codex 与 DSH 的原生任务组协作已实际验证；面板不直接调用模型 API，也不替 Agent 决定结论。
 
@@ -38,6 +38,14 @@ python build_desktop.py
 
 输出到 `release/StageRelay-<版本>-codex-dsh/`，生成带独立窗口的 `Stage Relay.exe`、协作桥 `StageRelayBridge.exe` 和随附运行环境，目标机器不需要安装 Python。桌面窗口使用 Microsoft WebView2 Runtime。`release/`、`build/` 与本机 `data/` 都不入库。
 
+在 Windows 上，可以从仓库根目录运行以下命令创建桌面上的 **Stage Relay** 快捷方式。双击图标启动桌面版。将示例路径换成实际的 `Stage Relay.exe` 路径。
+
+```powershell
+.\New-StageRelayShortcut.ps1 -ExePath '.\release\StageRelay-0.2.0\Stage Relay\Stage Relay.exe'
+```
+
+如果平时使用明确指定的数据目录，创建快捷方式时也传入 `-DataDir`，例如 `-DataDir '.\data-live'`。该目录须已存在并包含 `workspace.sqlite3`。升级后用新 EXE 路径重新运行命令即可更新桌面快捷方式。
+
 ## 建立自己的任务
 
 1. 新建任务，填写目标，选择或新建工作区文件夹，再指定方案监督、执行、汇总负责人。
@@ -57,6 +65,7 @@ python build_desktop.py
 - **暂缓不阻塞**：达到自主讨论上限的事件进入持久 `deferred` 集合，之后每次轮询重试，用户发言解锁后补送；它只推迟自己，同项目其他议题与新派发照常送达。
 - **合并**只并事件 ID 并持久化；第二轮合并与第一轮取并集，不覆盖已并入的 ID；被回收的成员从合并中被剔除，若头部被回收而其余事件仍有效，它们会各自恢复为独立派发，不会随之丢失。
 - **按需读取**提供 `relay_project`、`relay_task`、`relay_issue`、`relay_message`、`relay_event`、`relay_list` 与 `relay_rules`，读取前校验成员是否属于该项目；证据、决定与附件名原样返回，`relay_list` 分页并给出 `total` / `next_offset`，按路径自下而上取一条不需要读整个项目。
+- **读取附件原件**：面板把群聊附件保存在接入时指定的数据目录下的 `uploads/`。成员用项目 ID 和消息 ID 调用 `relay_attachments`，获取原名、媒体类型和本机路径，再用原应用的文件工具只读打开。议题附件仅向该议题成员返回。
 - **规则恢复**：完整协作规则每个绑定轮次下发一次，之后只带摘要；换绑、会话重建、长时间静默或规则文本改版后会重新下发一次全文，`relay_rules` 总能拿到原文。
 - **旧队列迁移**：升级时把尚未送达的旧式大提示原地改写为轻量体，保留 job 与事件唯一键、保留已并入的事件 ID；已送达、在途与不确定的记录不动，重复启动幂等。
 
@@ -91,7 +100,29 @@ python build_desktop.py
 ```powershell
 python -m pytest tests -q
 node --check web/app.js
-python qa/ui_fixture.py && node qa/ui_probe.mjs
+node qa/ui_probe.mjs
 ```
 
 `qa/` 下另有端到端脚本：`recycle_e2e_check.py`（项目回收往返）、`release_038_check.py`（打包 exe 清理流程）、`ab_dispatch_verify.py`（双会话派发隔离）、`rework_verify.py`（清理计划并发）、`stage_full_verify.py`（真实面板 + 打包桥的阶段汇总闭环）、`context_measure.py`（上下文体积与空闲轮询实测，`head` / `worktree` 两种取样）。它们各自使用隔离数据目录与独立端口，不触碰真实项目。
+
+一次性 QA 脚本每次使用独立的 `qa/qa-run-*` 目录，正常完成或抛出异常时清理；打包验证会先停止本次启动的面板。UI 探针自行生成测试数据，无需先写入夹具目录。验收日志、显式保存的证据和供后续步骤使用的原生会话工作区会保留；需要留存点名复现数据库时可使用 `python -B qa/mention_bound_probe.py --keep-evidence`。单独运行 Python QA 脚本时可加 `-B` 避免写入字节码缓存。
+
+## 私密工单的执行者和文件授权
+
+在「DSH 私密工单」绑定主管对话。点击「更换执行者」后编辑交接内容，确认派发时才切换。旧回执保留在「查看工单与回复」。交接前可调整模型和思考强度。
+
+Antigravity 私密工单需要已配对的原生桌面服务。模型目录按当前账号提供的可选档位读取，不包含 Orchestrator。每张工单选择专用项目中的一条已有会话；追问和重发沿用该会话。派发在后台进行，不抢前台、不自动新建会话、不降档。没选会话、会话失效或正忙时不发送，也不会自动重试。agy 入口已禁用。
+
+纯文本与文件工单都最多等待 15 分钟。若在原会话已看到结果而 SR 未收到回执，可手动「标记为人工确认已完成」。此操作保留原超时记录，不重发任务，不把人工确认伪装成自动回执。
+
+### 原生执行与授权
+
+DSH 只应描述一个局部操作及其输入、输出。SR 对新建、返修、交接、批准执行长度与敏感模式检查，限 320 字、4 行。规则不能识别所有用途，发送前请核对工单和材料。点击「精简子任务」可以修改旧草稿，旧的确认随即失效。
+
+默认只发文本。在「授权文件或媒体」选择主管工作区内一个文件。SR 向执行者提供独立临时目录中的匿名原样副本。原生应用可能保留输入，文件内容和元数据仍可暴露项目信息，临时目录不能保证操作系统级隔离。仅支持 UTF-8 源码或文本（32000 字节以内）以及 PNG、JPEG、WebP、MP4、MOV、WebM（128 MiB 以内）。
+
+文件默认只读。选择交付副本时，执行者必须实际生成指定的同格式文件。SR 只在本轮仍有效时把交付文件保存在数据目录的 private-deliveries 下，把路径交给 DSH 验收。不会自动替换项目原件，不调用转码器。能否读写取决于原应用的工具和权限。Antigravity 仅放行指向授权输入的 read_file / view_file 和指向指定输出的 write_file / write_to_file。未开放任意命令或额外目录权限。交付副本保留供用户验收，原生会话和已交付文件需另行管理。
+
+### 手动退回
+
+在「DSH 私密工单」的待确认单上点击「退回 DSH 拆解」，只通知原绑定主管。主管离线或忙碌时等待，不自动切换会话。触发隐私保护的旧工单不能派发。主管按退回编号提交一个匿名步骤后，保留原执行者和模型，仍需用户确认。点击「撤回并恢复原单」会让旧退回编号失效，已经送到 DSH 的通知无法撤销。

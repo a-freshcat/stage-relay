@@ -24,12 +24,16 @@ from .domain import Invalid, Store, export_markdown
 from .cleanup import Cleanup, scratch_for
 from .connections import Connections
 from .native_apps import open_application
+from .presence import PanelPresence
 from .runtime import Runtime
+from . import parallel
+from .private_orders import PrivateDesk
 from .codex import CodexManager, NativeError
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "web"
-USER_ACTIONS = {"project_create", "workspace_set", "demo_create", "demo_reset", "agent_save", "assign", "task_create", "task_edit", "dispatch", "pause", "resolve", "accept", "summary_request", "invite", "remove_member", "issue_create", "message", "project_message", "project_close", "record_archive", "record_restore", "project_forget", "project_restore", "mentions_read", "report_request", "report_fail"}
+USER_ACTIONS = {"project_create", "workspace_set", "demo_create", "demo_reset", "agent_save", "assign", "task_create", "task_edit", "dispatch", "pause", "resolve", "accept", "summary_request", "invite", "remove_member", "issue_create", "message", "project_message", "project_close", "record_archive", "record_restore", "project_forget", "project_restore", "mentions_read", "report_request", "report_fail",
+                "discussion_create", "discussion_confirm", "project_model_set", "parallel_configure"}
 SETTINGS_KINDS = {
     # Only these app-level leftovers may ever be listed for cleanup, and only
     # after the referenced project is gone. Sessions and credentials are not here.
@@ -74,6 +78,8 @@ class PanelServer(ThreadingHTTPServer):
         if self.credentials_path.exists():
             self.credentials = json.loads(self.credentials_path.read_text(encoding="utf-8"))
         super().__init__(address, Handler)
+        self.presence = PanelPresence(store.path.parent, self.server_port)
+        self.private = PrivateDesk(self)
         self.connections = Connections(store.path.parent, self.server_port, home=connection_home)
         self.refresh_credentials()
         self.codex=CodexManager(self,enabled=connection_home is None)
@@ -81,44 +87,16 @@ class PanelServer(ThreadingHTTPServer):
         # keep loading an older bridge just because that path was recorded once.
         self.bridge_refresh = self.repoint_bridges()
         self.register_scratch()
-        threading.Thread(target=self.codex.restore,daemon=True,name='RestoreNativeCodex').start()
         # Antigravity has no plugin of its own: the panel keeps the language
         # server advertised and delivers leased work itself. Started here so the
         # feature exists outside tests, and pointed at the language-server port
         # discovered from the app's own DevToolsActivePort file.
         self.antigravity_loop = None
-        # A test or a scripted host must never attach to the user's live app, and
-        # `connection_home` is exactly the marker that this panel is not the real
-        # one. Only the installed panel connects.
+        self.antigravity_error = None
         if connection_home is None:
-            threading.Thread(target=self._start_antigravity, daemon=True, name='StartAntigravity').start()
-
-    def _start_antigravity(self):
-        """Attach to the app whenever it becomes available.
-
-        The app is not necessarily running when the panel starts: measured here,
-        the language server came up 83 seconds after the panel. Trying once at
-        construction and giving up left the panel permanently without the loop,
-        and the only visible symptom was a null status. So a failed attempt is
-        retried, with the reason kept current so the status can explain itself.
-        """
-        import traceback
-        while not getattr(self, '_stop_antigravity', False):
-            try:
-                from .antigravity import antigravity_ports, locate
-                from .antigravity_loop import AntigravityLoop
-                port = locate(antigravity_ports())
-                if not port:
-                    raise Invalid('没有发现可用的 Antigravity 语言服务器端口。')
-                self.antigravity_loop = AntigravityLoop(self, port)
-                self.antigravity_error = None
-                self.antigravity_loop.start()
-                return
-            except Exception as error:
-                self.antigravity_loop = None
-                self.antigravity_error = f"{type(error).__name__}: {error}"
-                # Wait for the app to appear; the panel must not spin on a probe.
-                time.sleep(5)
+            from .antigravity_loop import AntigravityLoop
+            self.antigravity_loop = AntigravityLoop(self, None)
+            self.antigravity_loop.start()
 
     def repoint_bridges(self):
         """Make already-authorized members load this package's bridge.
@@ -160,7 +138,31 @@ class PanelServer(ThreadingHTTPServer):
                 # A scratch registry is housekeeping; never block startup on it.
                 continue
 
+    def serve_forever(self, poll_interval=0.5):
+        try:
+            try:
+                self.presence.start()
+            except OSError:
+                logging.exception("Could not publish Stage Relay panel presence")
+            threading.Thread(target=self.codex.restore,daemon=True,name='RestoreNativeCodex').start()
+            super().serve_forever(poll_interval)
+        finally:
+            try:
+                self.presence.stop()
+            except OSError:
+                logging.exception("Could not remove Stage Relay panel presence")
+
+    def service_actions(self):
+        try:
+            self.presence.refresh()
+        except OSError:
+            logging.exception("Could not refresh Stage Relay panel presence")
+
     def server_close(self):
+        if getattr(self, 'antigravity_loop', None):
+            self.antigravity_loop.stop()
+        if hasattr(self, 'private'):
+            self.private.stop.set()
         if hasattr(self,'codex'):self.codex.close()
         super().server_close()
 
@@ -322,6 +324,29 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/"):
                 self.panel_auth()
                 query = parse_qs(parsed.query)
+                if path == "/api/native/codex/image":
+                    project, agent, session, seq = (query.get(k, [""])[0] for k in ("project", "agent", "session", "seq"))
+                    index = int(query.get("index", ["0"])[0])
+                    image = self.server.runtime.generated_image(project, agent, session, int(seq), index)
+                    formats = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                               ".webp": "image/webp", ".gif": "image/gif"}
+                    if image is None or image.suffix.lower() not in formats:
+                        raise Invalid("图片原件不可用。")
+                    with image.open("rb") as handle:
+                        content = handle.read(24 * 1024 * 1024 + 1)
+                    if len(content) > 24 * 1024 * 1024:
+                        raise Invalid("图片超过 24 MB 的面板预览上限。")
+                    mime = formats[image.suffix.lower()]
+                    is_image = {
+                        "image/png": content.startswith(b"\x89PNG\r\n\x1a\n"),
+                        "image/jpeg": content.startswith(b"\xff\xd8\xff"),
+                        "image/webp": content.startswith(b"RIFF") and content[8:12] == b"WEBP",
+                        "image/gif": content.startswith((b"GIF87a", b"GIF89a")),
+                    }
+                    if not is_image[mime]:
+                        raise Invalid("原件不是可预览的图片。")
+                    self.send_bytes(content, mime)
+                    return
                 if path == "/api/native/antigravity/sessions":
                     # Read-only discovery, reachable by the panel as a plain GET.
                     self.json(self.antigravity_sessions(query.get("project_id", [None])[0]))
@@ -338,6 +363,10 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/state":
                     state = self.server.store.snapshot()
                     state['runtime'] = self.server.runtime.snapshot()
+                    state['private_desks'] = self.server.private.snapshot()
+                    loop = self.server.antigravity_loop
+                    if loop:
+                        state['agDesktop'] = {k:loop.state.get(k) for k in ('running', 'online')}
                     state['codexNative'] = self.server.codex.snapshot()
                     state['storage_path'] = str(self.server.store.path.parent)
                     state['app_version'] = __version__
@@ -413,6 +442,10 @@ class Handler(BaseHTTPRequestHandler):
                 action = body.get("action")
                 if action == 'runtime_poll':
                     result = self.server.runtime.poll(actor,body.get('args',{}))
+                elif action == 'private_order':
+                    result = self.server.private.command(actor, body['args'])
+                elif action == 'runtime_parallel_check':
+                    result = self.server.runtime.check_parallel(actor,body.get('args',{}).get('id'))
                 elif action == 'runtime_receipt':
                     result = self.server.runtime.receipt(actor,body.get('args',{}))
                 elif action == 'runtime_event':
@@ -440,6 +473,10 @@ class Handler(BaseHTTPRequestHandler):
                     args = body.get("args", {})
                     result = self.server.store.read_message(actor, args.get("project_id"),
                                                             args.get("message_id"), args.get("issue_id"))
+                elif action == "read_attachments":
+                    args = body.get("args", {})
+                    result = self.server.store.read_attachments(actor, args.get("project_id"),
+                                                                args.get("message_id"), args.get("issue_id"))
                 elif action == "read_list":
                     args = body.get("args", {})
                     result = self.server.store.read_list(actor, args.get("project_id"), args.get("kind"),
@@ -461,19 +498,29 @@ class Handler(BaseHTTPRequestHandler):
             self.panel_auth()
             if self.headers.get("X-Relay-Client") != "panel":
                 raise PermissionError("请使用本地面板提交。")
-            if path == '/api/native/codex/connect':
+            if path == '/api/private':
+                self.json(self.server.private.control(body))
+            elif path == '/api/native/codex/connect':
                 self.json(self.server.codex.request_connect(body.get('agent_id')))
             elif path == '/api/native/codex/respond':
                 self.json(self.server.codex.respond(body.get('agent_id'),body.get('request_key'),body.get('answer',{})))
             elif path == '/api/runtime/model':
                 self.json(self.server.runtime.model_command(body.get('project_id'),body.get('agent_id'),body.get('operation'),body.get('selection')))
+            elif path == '/api/native/antigravity/models':
+                loop = self.server.antigravity_loop
+                if not loop:
+                    raise Invalid(self.server.antigravity_error or '请先连接 Antigravity 原生应用。')
+                self.json({"models": loop.connect().models()})
             elif path == '/api/runtime/create':
                 self.json(self.server.runtime.create_session(body.get('project_id'),body.get('agent_id'),replace=body.get('replace') is True))
+            elif path == '/api/runtime/parallel':
+                self.json(parallel.control(self.server.store, body.get('operation'), body))
             elif path == '/api/native/antigravity/sessions':
                 self.json(self.antigravity_sessions(body.get('project_id')))
                 return
             elif path == '/api/runtime/bind':
-                self.json(self.server.runtime.bind(body.get('project_id'),body.get('agent_id'),body.get('session_id')))
+                self.json(self.server.runtime.bind(body.get('project_id'),body.get('agent_id'),body.get('session_id'),
+                                                   discussion_workspace=body.get('discussion_workspace')))
             elif path == "/api/application/open":
                 member = next((a for a in self.server.store.snapshot()["agents"] if a["id"] == body.get("agent_id")), None)
                 if not member:
@@ -566,13 +613,32 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.server.store.apply(action, args)
                 if action == "record_archive":
                     self.server.runtime.cancel_archived_record(args.get("project_id"), args.get("kind"), args.get("item_id"), args.get("issue_id"))
-                if action in {"project_create", "demo_create"} and not result.get("demo"):
+                if action in {"project_create", "discussion_confirm"} and not result.get("demo"):
                     # A new project gets its registered scratch directory immediately,
                     # otherwise the folder only appears after a restart.
                     try:
                         scratch_for(self.server.store.path.parent, result["id"])
                     except OSError:
                         pass
+                if action in {"discussion_create", "discussion_confirm"}:
+                    selected = (result["discussion_members"] if result.get("discussion")
+                                else set(result["assignments"].values()))
+                    statuses = {}
+                    for member in self.server.store.snapshot()["agents"]:
+                        agent_id = member["id"]
+                        if agent_id not in selected:
+                            continue
+                        if member["app"] == "antigravity":
+                            if not (action == "discussion_create" and args.get("antigravity_session") and agent_id == "antigravity"):
+                                statuses[agent_id] = "请绑定应用内已有会话"
+                            continue
+                        try:
+                            session = self.server.runtime.create_session(result["id"], agent_id, wait_for_connection=True)
+                            if session["status"] == "queued":
+                                statuses[agent_id] = "正在准备原生会话"
+                        except Invalid as error:
+                            statuses[agent_id] = str(error)
+                    result = {**result, "session_setup": statuses}
                 if action == "agent_save":
                     self.server.refresh_credentials()
                 if action == "remove_member":
@@ -644,6 +710,7 @@ def main():
         except (OSError, ValueError):
             parser.error(f"端口 {args.port} 无法使用，请用 --port 指定其他端口。")
         running_dir = existing.get("data_dir")
+        running_version = existing.get("version")
         # A second process must never publish a different store on the port the
         # user already has open: the page would then show other (or no) projects.
         if running_dir and Path(running_dir).resolve() != args.data_dir:
@@ -656,11 +723,20 @@ def main():
         # updated the code reads "already running" as "it restarted", and keeps
         # talking to the old process while wondering why nothing changed.
         print(f"Stage Relay 已在运行：http://127.0.0.1:{args.port}", flush=True)
-        print(f"  该实例 pid {existing.get('pid')}，版本 {existing.get('version')}，"
+        print(f"  该实例 pid {existing.get('pid')}，版本 {running_version}，"
               f"加载的是它自己启动时的代码。", flush=True)
         print("  本次未启动新版本；这里只是打开既有服务。", flush=True)
-        print(f"  如需加载更新的代码，请先结束 pid {existing.get('pid')} 再启动。", flush=True)
         print(describe(args.data_dir), flush=True)
+        if running_version != __version__:
+            # Return a distinct code instead of only telling the user to go find
+            # the process: the launcher turns this into an offered switch, which
+            # is the step that actually loads the new code.
+            print(f"  现在跑的是 {running_version}，本文件是 {__version__}。", flush=True)
+            print("  需要切换时由启动器处理（它会先核实这个 pid，再结束它）。", flush=True)
+            if args.open:
+                webbrowser.open(f"http://127.0.0.1:{args.port}")
+            return 3
+        print(f"  如需加载更新的代码，请先结束 pid {existing.get('pid')} 再启动。", flush=True)
         if args.open:
             webbrowser.open(f"http://127.0.0.1:{args.port}")
         return

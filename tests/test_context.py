@@ -89,7 +89,7 @@ class ReplyTarget(unittest.TestCase):
                                                        "reporter": "codex"}})
         issue = runtime.store.apply("issue_create", {
             "project_id": project["id"], "title": "i", "body": "b",
-            "members": ["deepseek"], "task_ids": []}, actor="codex")
+            "members": ["deepseek"], "task_ids": []}, actor="user")
         runtime.store.apply("message", {"project_id": project["id"],
                                         "issue_id": issue["id"], "body": "do it",
                                         "mentions": ["deepseek"]}, actor="codex")
@@ -100,6 +100,8 @@ class ReplyTarget(unittest.TestCase):
         runtime.bind(project["id"], "deepseek", session)
         first = runtime.poll("deepseek", payload)["jobs"]
         self.assertTrue(first)
+        for job in first:
+            runtime.receipt("deepseek", {"id": job["id"], "status": "delivered"})
         # Pretend the session was told about an older revision of the rules.
         with runtime.store.connect() as db:
             db.execute("UPDATE native_rules SET rules_version='stage-relay/rules/v0' "
@@ -250,6 +252,24 @@ class ContextGrowth(unittest.TestCase):
         self.assertLess(len(second["events"]), len(first["events"]) + 1)
         everything = self.store.inbox("deepseek", after=0)
         self.assertGreaterEqual(len(everything["events"]), len(first["events"]))
+
+    def test_connection_events_advance_cursor_without_inventing_project_events(self):
+        start = self.store.inbox('deepseek')['cursor']
+        self.store.apply('connect', {'session': 'test'}, 'deepseek')
+        inbox = self.store.inbox('deepseek', after=start)
+        self.assertGreater(inbox['cursor'], start)
+        self.assertEqual(inbox['page']['scanned'], 1)
+        self.assertEqual(inbox['page']['returned'], 0)
+        self.assertEqual(inbox['events'], [])
+
+    def test_agent_only_issue_cannot_wake_a_member_without_user_authorization(self):
+        issue = self.store.apply('issue_create', {
+            'project_id': self.pid, 'title': '无人授权', 'body': '测试',
+            'members': ['deepseek']}, 'codex')
+        self.drain()
+        self.store.apply('message', {'project_id': self.pid, 'issue_id': issue['id'],
+                                     'body': '@deepseek OK', 'mentions': ['deepseek']}, 'codex')
+        self.assertEqual(self.runtime.poll('deepseek', {'app':'dsh','sessions':self.sessions})['jobs'], [])
 
     def test_a_lost_inbox_response_does_not_lose_events(self):
         """Codex's repro: read, drop the reply, read again — nothing may vanish."""
@@ -445,7 +465,7 @@ class ContextGrowth(unittest.TestCase):
         """Codex's head-of-line case: a deferred issue A must not stop issue B."""
         bound = self.store.apply("issue_create", {
             "project_id": self.pid, "title": "议题A", "body": "A 讨论",
-            "members": ["codex", "deepseek"]}, "codex")
+            "members": ["codex", "deepseek"]}, "user")
         for n in range(4):
             self.store.apply("message", {"project_id": self.pid, "issue_id": bound["id"],
                                          "body": f"A 回复 {n}"}, "codex")
@@ -456,7 +476,7 @@ class ContextGrowth(unittest.TestCase):
         # ...while a brand-new task for B still has to reach the member.
         other = self.store.apply("issue_create", {
             "project_id": self.pid, "title": "议题B", "body": "B 需要处理",
-            "members": ["codex", "deepseek"]}, "codex")
+            "members": ["codex", "deepseek"]}, "user")
         task = self.store.apply("task_create", {"project_id": self.pid, "title": "B 板块",
                                               "acceptance": "读回", "owner": "deepseek"})
         self.store.apply("dispatch", {"project_id": self.pid})
@@ -469,8 +489,7 @@ class ContextGrowth(unittest.TestCase):
         with self.store.connect() as db:
             deferred_seqs = {row[0] for row in db.execute(
                 "SELECT seq FROM native_deferred WHERE project=? AND agent='deepseek'", (self.pid,))}
-        # Only A's fifth reply is postponed; A's own earlier replies were already
-        # suppressed by the bound at creation time and never became deferrals.
+        # The fifth reply must remain deferred even as B advances.
         self.assertTrue(deferred_seqs)
         postponed = [seq for seq in deferred_seqs
                      if "A 第五条" in json.dumps(self.store.read_event("deepseek", self.pid, seq),

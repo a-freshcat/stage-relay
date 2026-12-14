@@ -22,6 +22,7 @@ from pathlib import Path
 from .cleanup import atomic_replace
 from .domain import Invalid
 from .native_apps import application_target, dsh_runtime
+from .presence import presence_path
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -105,7 +106,8 @@ class Connections:
         current = self.current_entry(agent)
         if self.contract(owned.get("args")) != self.contract(current["args"]):
             return None
-        if str(owned.get("command")) == current["command"] and owned.get("args") == current["args"]:
+        dsh_migrated = agent['app'] != 'dsh' or self.owned[agent['id']].get('panel_managed_mcp') is True
+        if dsh_migrated and str(owned.get("command")) == current["command"] and owned.get("args") == current["args"]:
             return None
         plan = self.prepare(agent)
         return self.commit(plan["plan_id"], True)
@@ -185,23 +187,31 @@ class Connections:
             updated = cleaned if remove else cleaned.rstrip() + f"\n\n{begin}\n{block}{end}\n"
             tomllib.loads(updated)
         else:
-            if re.search(r"^\s*-\s*id:\s*['\"]?" + re.escape(server) + r"['\"]?\s*$", cleaned, re.M):
+            if re.search(r"^\s*-\s*id:\s*['\"]?" + re.escape(server) + r"(?:-native)?['\"]?\s*$", cleaned, re.M):
                 raise Invalid("已有同名 DSH 配置，未覆盖。")
             if not remove:
                 cleaned = re.sub(r"^\[\]\s*$", "", cleaned, flags=re.M)
-            # Cordis supports one independently scoped MCP client entry per server.
-            block = f"- id: {server}\n  name: '@deepseek-ai/dsh-mcp-client'\n  config:\n    serverName: {server}\n    transport: stdio\n    command: {json.dumps(entry['command'])}\n    args: {json.dumps(entry['args'], ensure_ascii=False)}\n"
+            block = ""
             if not remove:
                 runtime=dsh_runtime()
                 plugin=ROOT/'integrations/dsh/index.mjs'
                 if not plugin.is_file():
                     raise Invalid('DSH 原生连接插件缺失，请使用完整应用文件夹。')
-                native_config={'panelUrl':f'http://127.0.0.1:{self.port}','agentId':agent['id'],'credentialsFile':str(self.data_dir/'bridge-credentials.json'),'runtimeRoot':str(runtime)}
-                plugin_uri=plugin.as_uri()+'?v='+self.digest(plugin.read_bytes())[:16]
-                block+=f"- id: {server}-native\n  name: {json.dumps(plugin_uri)}\n  config: {json.dumps(native_config,ensure_ascii=False)}\n"
-                # cordis.patch.yml contains patch operations, not loader entries.
-                # A plain id row only changes an existing entry and silently skips
-                # new ids. The official root insert operation adds both entries.
+                helper=plugin.with_name('private.mjs')
+                revision=self.digest(plugin.read_bytes()+(helper.read_bytes() if helper.is_file() else b''))[:16]
+                native_config = {
+                    'pluginRevision': revision,
+                    'panelUrl': f'http://127.0.0.1:{self.port}',
+                    'agentId': agent['id'],
+                    'credentialsFile': str(self.data_dir / 'bridge-credentials.json'),
+                    'presenceFile': str(presence_path(self.data_dir, self.port)),
+                    'runtimeRoot': str(runtime),
+                    'mcpClient': {'serverName': server, 'transport': 'stdio', **entry},
+                }
+                plugin_uri=plugin.as_uri()+'?v='+revision
+                block=f"- id: {server}-native\n  name: {json.dumps(plugin_uri)}\n  config: {json.dumps(native_config,ensure_ascii=False)}\n"
+                # The native plugin mounts the official MCP client after the
+                # panel starts, rather than declaring an eager stdio launcher.
                 block='- insert:\n'+''.join('  '+line+'\n' for line in block.splitlines())
             updated = cleaned if remove else cleaned.rstrip() + f"\n\n{begin}\n{block}{end}\n"
             has_rows = any(line.strip() and not line.lstrip().startswith("#") for line in updated.splitlines())
@@ -278,6 +288,8 @@ class Connections:
             self.owned.pop(agent["id"], None)
         else:
             self.owned[agent["id"]] = {"entry": self.entry(agent), "path": str(target)}
+            if agent['app'] == 'dsh':
+                self.owned[agent['id']]['panel_managed_mcp'] = True
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.journal.write_text(json.dumps(self.owned, ensure_ascii=False), encoding="utf-8")
         del self.plans[plan_id]
@@ -319,7 +331,7 @@ class Connections:
             # DSH keeps an independently scoped entry; presence is what the
             # panel owns, and re-parsing its YAML here would duplicate the
             # validator that prepare already ran.
-            present = re.search(r"^\s*-\s*id:\s*['\"]?" + re.escape(server), text, re.M) is not None
+            present = re.search(r"^\s*-\s*id:\s*['\"]?" + re.escape(server) + r"(?:-native)?['\"]?\s*$", text, re.M) is not None
             if plan["remove"] and present:
                 return f"撤销后仍存在 {server}"
             if not plan["remove"] and not present:

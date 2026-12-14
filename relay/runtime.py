@@ -2,17 +2,12 @@
 
 import json
 import time
-from . import brief, rules
-from .domain import Invalid, now, uid
+from . import brief, parallel, rules
+from .domain import ISSUE_SCOPED_KINDS, Invalid, issue_dispatch_members, now, project_members, uid
 
 
 # A lease must outlast a turn that runs a real tool; renewing it is the
 # delivery side's job, this is only the window before a crash is assumed.
-# Kinds whose audience is decided by an issue's membership, not just by the
-# recipients stamped on the event. Named so the wake whitelist stays the one
-# obvious set of kinds in this module.
-ISSUE_SCOPED_KINDS = frozenset({"message", "issue_create", "invite", "resolve"})
-
 LEASE_SECONDS = 900
 
 
@@ -21,6 +16,9 @@ class Runtime:
         self.store = store
         with store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            parallel.initialize(db)
+            db.execute("""CREATE TABLE IF NOT EXISTS private_desks(
+                session TEXT PRIMARY KEY, name TEXT, cwd TEXT, binding TEXT UNIQUE)""")
             db.execute('CREATE TABLE IF NOT EXISTS native_hosts(agent TEXT PRIMARY KEY, body TEXT NOT NULL, seen REAL NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS native_bindings(project TEXT, agent TEXT, session TEXT, PRIMARY KEY(project,agent))')
             db.execute('CREATE TABLE IF NOT EXISTS native_jobs(id TEXT PRIMARY KEY, project TEXT, agent TEXT, session TEXT, event INTEGER, status TEXT, body TEXT, updated REAL, UNIQUE(event,agent))')
@@ -51,13 +49,51 @@ class Runtime:
         self.migrate_queued()
 
     def snapshot(self):
+        from .codex import activity_image_paths
+
         with self.store.connect() as db:
             hosts=[dict(agent=r[0],**json.loads(r[1]),online=time.time()-r[2]<15) for r in db.execute('SELECT agent,body,seen FROM native_hosts')]
             bindings=[dict(project=r[0],agent=r[1],session=r[2],generation=(db.execute('SELECT generation FROM native_binding_meta WHERE project=? AND agent=?',(r[0],r[1])).fetchone() or [1])[0]) for r in db.execute('SELECT project,agent,session FROM native_bindings')]
             jobs=[dict(id=r[0],project=r[1],agent=r[2],session=r[3],status=r[4],detail=json.loads(r[5]),updated=r[6]) for r in db.execute('SELECT id,project,agent,session,status,body,updated FROM native_jobs ORDER BY updated DESC LIMIT 80')]
             activity=[dict(agent=r[0],session=r[1],seq=r[2],**json.loads(r[3])) for r in db.execute('SELECT agent,session,seq,body FROM native_activity ORDER BY rowid DESC LIMIT 120')]
             resources=[dict(id=r[0],project=r[1],agent=r[2],session=r[3],origin=r[4],parent=r[5],created=r[6],status=r[7],detail=r[8]) for r in db.execute('SELECT id,project,agent,session,origin,parent,created,status,detail FROM native_resources ORDER BY created')]
-        return dict(hosts=hosts,bindings=bindings,jobs=jobs,activity=activity,resources=resources)
+            workers = parallel.entries(db)
+            integrations = parallel.integrations(db)
+            image_events = db.execute("""SELECT a.agent,a.session,a.seq,b.project,a.body,c.workspace FROM native_activity a
+                          JOIN native_bindings b ON b.agent=a.agent AND b.session=a.session
+                          JOIN codex_threads c ON c.id=a.session AND c.agent=a.agent
+                          WHERE json_extract(a.body, '$.data.image.path') IS NOT NULL
+                          OR (json_extract(a.body, '$.type')='assistant/message' AND
+                              (a.body LIKE '%.png%' OR a.body LIKE '%.jpg%' OR a.body LIKE '%.jpeg%'
+                               OR a.body LIKE '%.webp%' OR a.body LIKE '%.gif%'))
+                          ORDER BY a.rowid DESC LIMIT 60""").fetchall() if db.execute(
+                              "SELECT 1 FROM sqlite_master WHERE name='codex_threads'").fetchone() else []
+        images = []
+        seen = set()
+        for agent, session, seq, project, raw, workspace in image_events:
+            for index, image in activity_image_paths(json.loads(raw), workspace, session).items():
+                key = (project, image)
+                if key not in seen:
+                    seen.add(key)
+                    images.append(dict(agent=agent, session=session, seq=seq, project=project, index=index, name=image.name))
+        return dict(hosts=hosts,bindings=bindings,jobs=jobs,activity=activity,resources=resources,images=images,
+                    parallel_tasks=workers, parallel_integrations=integrations)
+
+    def generated_image(self, project, agent, session, seq, index=0):
+        from .codex import activity_image_paths
+
+        with self.store.connect() as db:
+            row = db.execute("""SELECT a.body, c.workspace FROM native_activity a
+                JOIN native_bindings b ON b.agent=a.agent AND b.session=a.session
+                JOIN codex_threads c ON c.id=a.session AND c.agent=a.agent
+                WHERE b.project=? AND a.agent=? AND a.session=? AND a.seq=?""",
+                (project, agent, session, seq)).fetchone()
+        if not row:
+            raise Invalid("找不到此项目会话的图片。")
+        paths = activity_image_paths(json.loads(row[0]), row[1], session)
+        if index not in paths:
+            raise Invalid("该活动没有已保存的图片。")
+        return paths[index]
 
     @staticmethod
     def _generation(db, project, agent):
@@ -134,13 +170,21 @@ class Runtime:
         if db.execute('SELECT 1 FROM native_rules WHERE agent=? AND session=?', (agent, session)).fetchone():
             db.execute('UPDATE native_rules SET full_confirmed=1,compact=compact+1 WHERE agent=? AND session=?', (agent, session))
 
-    def bind(self, project_id, agent_id, session_id):
+    def bind(self, project_id, agent_id, session_id, discussion_workspace=None):
         state=self.store.snapshot()
         p=next((p for p in state['projects'] if p['id']==project_id),None)
-        if not p or p['demo']:
+        if not p or p['demo'] or p.get('closed'):
             raise Invalid('请选择真实项目。')
+        if p.get('discussion') and agent_id not in project_members(p):
+            raise Invalid('请先把此成员加入讨论。')
         with self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            current_state = self.store._state(db.execute('SELECT body FROM workspace WHERE id=1').fetchone()[0])
+            if db.execute('SELECT 1 FROM private_desks WHERE session=?', (session_id,)).fetchone():
+                raise Invalid('此对话是私密工单主管，请另选对话。')
+            latest = next((p for p in current_state['projects'] if p['id'] == project_id), None)
+            if not latest or latest.get('closed') or latest.get('workspace') != p.get('workspace'):
+                raise Invalid('项目工作区或状态已变更，请重新选择会话。')
             row=db.execute('SELECT body,seen FROM native_hosts WHERE agent=?',(agent_id,)).fetchone()
             if not row or time.time()-row[1]>15:
                 raise Invalid('原应用连接未就绪，请先连接原生会话插件。')
@@ -149,7 +193,14 @@ class Runtime:
                 raise Invalid('该会话已离线，请刷新。')
             # Native sessions must explicitly advertise their own working directory.
             from pathlib import Path
-            if not session.get('workspace') or Path(session['workspace']).resolve()!=Path(p['workspace']).resolve():
+            actual = Path(session['workspace']).resolve() if session.get('workspace') else None
+            expected = Path(latest['workspace']).resolve()
+            override = actual is not None and actual != expected
+            if actual is None or (override and not (
+                    latest.get('discussion') and agent_id == 'antigravity'
+                    and agent_id in project_members(latest)
+                    and isinstance(discussion_workspace, str) and discussion_workspace
+                    and Path(discussion_workspace).resolve() == actual and actual.is_dir())):
                 raise Invalid('原应用会话的工作区与项目不同，请在原应用打开对应项目后再绑定。')
             other=db.execute('SELECT project,agent FROM native_bindings WHERE session=? AND NOT(project=? AND agent=?)',(session_id,project_id,agent_id)).fetchone()
             if other:
@@ -184,10 +235,42 @@ class Runtime:
                 db.execute('INSERT INTO native_binding_meta VALUES(?,?,?,?) ON CONFLICT(project,agent) DO UPDATE SET generation=native_binding_meta.generation+1,updated=excluded.updated',(project_id,agent_id,1,time.time()))
             else:
                 db.execute('INSERT INTO native_binding_meta VALUES(?,?,?,?) ON CONFLICT(project,agent) DO NOTHING',(project_id,agent_id,1,time.time()))
-            db.execute('INSERT OR REPLACE INTO native_bindings VALUES(?,?,?)',(project_id,agent_id,session_id))
-            if not db.execute('SELECT 1 FROM native_resources WHERE project=? AND agent=? AND session=?',(project_id,agent_id,session_id)).fetchone():
-                db.execute('INSERT INTO native_resources VALUES(?,?,?,?,?,?,?,?,?,?)',(uid('resource'),project_id,agent_id,session_id,'user-bound','',time.time(),time.time(),'active','用户在原应用中指定并绑定；结束时只解绑'))
+            self._record_user_binding(db, project_id, agent_id, session_id)
+            workspaces = latest.get('discussion_workspaces', {})
+            if override or agent_id in workspaces:
+                if override:
+                    workspaces[agent_id] = str(actual)
+                else:
+                    workspaces.pop(agent_id, None)
+                latest['discussion_workspaces'] = workspaces
+                db.execute('UPDATE workspace SET body=? WHERE id=1', (json.dumps(current_state, ensure_ascii=False),))
         return dict(project=project_id,agent=agent_id,session=session_id)
+
+    @staticmethod
+    def _record_user_binding(db, project_id, agent_id, session_id):
+        db.execute('INSERT OR REPLACE INTO native_bindings VALUES(?,?,?)',(project_id,agent_id,session_id))
+        if not db.execute('SELECT 1 FROM native_resources WHERE project=? AND agent=? AND session=?',(project_id,agent_id,session_id)).fetchone():
+            db.execute('INSERT INTO native_resources VALUES(?,?,?,?,?,?,?,?,?,?)',(uid('resource'),project_id,agent_id,session_id,'user-bound','',time.time(),time.time(),'active','用户在原应用中指定并绑定；结束时只解绑'))
+
+    @staticmethod
+    def bind_discussion_antigravity(db, project, session_id):
+        """Bind the explicitly chosen, still available chat before publishing the discussion."""
+        from pathlib import Path
+
+        row = db.execute("SELECT body,seen FROM native_hosts WHERE agent='antigravity'").fetchone()
+        if not row or time.time() - row[1] > 15:
+            raise Invalid("Antigravity 会话目录已离线，请重新读取会话。")
+        host = json.loads(row[0])
+        session = next((s for s in host['sessions'] if s['id'] == session_id), None)
+        if host.get('app') != 'antigravity' or not session or not session.get("workspace"):
+            raise Invalid("所选 Antigravity 会话已不可用，请重新选择。")
+        if db.execute("SELECT 1 FROM native_bindings WHERE session=?", (session_id,)).fetchone():
+            raise Invalid("该 Antigravity 会话已绑定其他项目，请选择另一条对话。")
+        workspace = Path(session["workspace"]).resolve()
+        if not workspace.is_dir():
+            raise Invalid("所选 Antigravity 会话的工作区已不可用。")
+        project["workspace"] = str(workspace)
+        Runtime._record_user_binding(db, project["id"], "antigravity", session_id)
 
     def create_session(self, project_id, agent_id, wait_for_connection=False, replace=False):
         state=self.store.snapshot()
@@ -203,8 +286,14 @@ class Runtime:
             # can never run.
             raise Invalid('Antigravity 暂不支持新建会话：新会话首轮执行会失败。请在应用中打开会话后改用绑定。')
         if project.get('closed'):raise Invalid('任务已结束，不能创建新的工作会话。')
+        if project.get('discussion') and agent_id not in project_members(project):
+            raise Invalid('请先把此成员加入讨论。')
         with self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            current_state = self.store._state(db.execute('SELECT body FROM workspace WHERE id=1').fetchone()[0])
+            latest = next((p for p in current_state['projects'] if p['id'] == project_id), None)
+            if not latest or latest.get('closed') or latest.get('workspace') != project['workspace']:
+                raise Invalid('项目工作区或状态已变更，请重新发起接入。')
             existing=db.execute('SELECT session FROM native_bindings WHERE project=? AND agent=?',(project_id,agent_id)).fetchone()
             if wait_for_connection:
                 if existing:return {'session':existing[0],'status':'bound'}
@@ -215,7 +304,7 @@ class Runtime:
             if db.execute("SELECT 1 FROM native_jobs WHERE project=? AND agent=? AND session='' AND status IN ('queued','leased','uncertain')",(project_id,agent_id)).fetchone():
                 raise Invalid('该成员已有创建会话请求，请等待结果。')
             job=uid('create')
-            db.execute('INSERT INTO native_jobs VALUES(?,?,?,?,?,?,?,?)',(job,project_id,agent_id,'',None,'queued',json.dumps(dict(kind='create-session',workspace=project['workspace'],previous_session=existing[0] if existing else None),ensure_ascii=False),time.time()))
+            db.execute('INSERT INTO native_jobs VALUES(?,?,?,?,?,?,?,?)',(job,project_id,agent_id,'',None,'queued',json.dumps(dict(kind='create-session',workspace=project['workspace'],title=project['title'],previous_session=existing[0] if existing else None),ensure_ascii=False),time.time()))
         return {'id':job,'status':'queued'}
 
     def created(self,agent,payload):
@@ -225,9 +314,14 @@ class Runtime:
         with self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT project,body,status FROM native_jobs WHERE id=? AND agent=?',(payload.get('id'),agent)).fetchone()
-            if not row or json.loads(row[1]).get('kind')!='create-session' or row[2]!='leased':
+            if not row or json.loads(row[1]).get('kind')!='create-session':
                 raise Invalid('没有对应的用户创建授权。')
             detail=json.loads(row[1])
+            if detail.get('parallel_task') and row[2] in {'leased', 'uncertain', 'delivered'}:
+                state = self.store._state(db.execute('SELECT body FROM workspace WHERE id=1').fetchone()[0])
+                return parallel.record_created(db, self.store, state, payload['id'], agent, row[0], detail, session)
+            if row[2]!='leased':
+                raise Invalid('没有对应的用户创建授权。')
             old=db.execute('SELECT session FROM native_bindings WHERE project=? AND agent=?',(row[0],agent)).fetchone()
             previous=old[0] if old else None
             if previous!=detail.get('previous_session'):
@@ -491,7 +585,7 @@ class Runtime:
             detail = json.loads(raw)
         except ValueError:
             return False
-        if agent_id not in detail.get("recipients", []):
+        if agent_id not in detail.get("wake_recipients", detail.get("recipients", [])):
             return False
         issue_id = detail.get("issue_id")
         if not issue_id or kind not in ISSUE_SCOPED_KINDS:
@@ -503,7 +597,7 @@ class Runtime:
         issue = next((i for i in project.get("issues", []) if i["id"] == issue_id), None)
         if issue is None:
             return False
-        return (not issue.get("archived")) and agent_id in issue.get("members", [])
+        return not issue.get("archived") and agent_id in issue_dispatch_members(issue)
 
     def reconcile(self):
         """Re-check registrations after a crash instead of guessing by name.
@@ -515,6 +609,7 @@ class Runtime:
         now_ts = time.time()
         with self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            parallel.expired_receipts(db, now_ts - 30)
             db.execute("UPDATE native_jobs SET status='uncertain' WHERE status='leased' AND updated<?", (now_ts - 30,))
             active = set()
             for raw, in db.execute("SELECT body FROM native_jobs WHERE status IN ('queued','leased')"):
@@ -545,6 +640,8 @@ class Runtime:
             db.execute('BEGIN IMMEDIATE')
             plan['cancelled'] = db.execute("SELECT COUNT(*) FROM native_jobs WHERE project=? AND status IN ('queued','leased','uncertain')", (project_id,)).fetchone()[0]
             db.execute("UPDATE native_jobs SET status='cancelled' WHERE project=? AND status IN ('queued','leased','uncertain')", (project_id,))
+            db.execute("UPDATE parallel_tasks SET status='closed' WHERE project=? AND status NOT IN ('review','integrated')",
+                       (project_id,))
             db.execute('DELETE FROM native_bindings WHERE project=?', (project_id,))
             pending = set()
             for raw, in db.execute("SELECT body FROM native_jobs WHERE project=? AND status IN ('queued','leased')", (project_id,)):
@@ -600,13 +697,14 @@ class Runtime:
         with self.store.connect() as db:
             binding=db.execute('SELECT session FROM native_bindings WHERE project=? AND agent=?',(project,agent)).fetchone()
             host=db.execute('SELECT seen FROM native_hosts WHERE agent=?',(agent,)).fetchone()
-            if not binding or not host or time.time()-host[0]>15:
+            catalog_only = operation == 'model-catalog' and project is None
+            if (not catalog_only and not binding) or not host or time.time()-host[0]>15:
                 raise Invalid('请先绑定在线原生会话。')
             job=uid('model')
             body={'kind':operation}
             if operation=='model-select':
                 body['selection']={k:selection[k] for k in ('provider','model','reasoningEffort') if selection.get(k)}
-            db.execute('INSERT INTO native_jobs VALUES(?,?,?,?,?,?,?,?)',(job,project,agent,binding[0],None,'queued',json.dumps(body,ensure_ascii=False),time.time()))
+            db.execute('INSERT INTO native_jobs VALUES(?,?,?,?,?,?,?,?)',(job,project or '',agent,binding[0] if binding else '',None,'queued',json.dumps(body,ensure_ascii=False),time.time()))
         return {'id':job,'status':'queued'}
 
     def poll(self, agent, payload):
@@ -616,16 +714,42 @@ class Runtime:
         for s in sessions:
             if not isinstance(s,dict) or not isinstance(s.get('id'),str):
                 raise Invalid('会话标识缺失。')
-        state=self.store.snapshot()
-        projects={p['id']:p for p in state['projects'] if not p['demo']}
         with self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            db.execute('INSERT OR REPLACE INTO native_hosts VALUES(?,?,?)',(agent,json.dumps(dict(sessions=sessions,app=payload.get('app'),source=payload.get('source','native-plugin'))),time.time()))
+            state=self.store._state(db.execute('SELECT body FROM workspace WHERE id=1').fetchone()[0])
+            projects={p['id']:p for p in state['projects'] if not p['demo']}
+            issue_permissions = {issue['id']: issue_dispatch_members(issue)
+                                 for p in projects.values() for issue in p['issues']}
+            host = dict(sessions=sessions,app=payload.get('app'),source=payload.get('source','native-plugin'))
+            capable = payload.get('parallel_workers') is True and payload.get('app') in {'codex', 'dsh'}
+            host['parallel_workers'] = capable
+            if payload.get('app') == 'dsh':
+                host['private_orders'] = payload.get('private_orders') is True
+                host['private_returns'] = payload.get('private_returns') is True
+                host['project_model_selection'] = payload.get('project_model_selection') is True
+                can_resume = payload.get('bound_session_resume') is True
+                host['bound_session_resume'] = can_resume
+                if can_resume:
+                    errors = payload.get('resume_errors', {})
+                    if isinstance(errors, dict):
+                        host['resume_errors'] = {k: v[:160] for k, v in list(errors.items())[:30]
+                                                 if isinstance(v, str)}
+            else:
+                can_resume = False
+            db.execute('INSERT OR REPLACE INTO native_hosts VALUES(?,?,?)',(agent,json.dumps(host),time.time()))
+            if capable:
+                parallel.reconcile_turns(db, agent, sessions)
             bindings=db.execute('SELECT project,session FROM native_bindings WHERE agent=?',(agent,)).fetchall()
+            loaded = {s['id'] for s in sessions}
+            resume = {}
             for project,session in bindings:
                 p=projects.get(project)
-                if not p or p['paused'] or session not in {s['id'] for s in sessions}:
+                if not p or p['paused'] or p.get('closed') or (not can_resume and session not in loaded):
                     continue
+                pinned = p.get('discussion_workspaces', {}).get(agent)
+                if pinned and not self._advertised_workspace(sessions, session, pinned):
+                    continue
+                parallel.schedule(self.store, db, p, agent, session, capable)
                 # Only events never evaluated for this member are scanned, so a
                 # long project does not cost more per wake than a new one.
                 cursor_row=db.execute('SELECT seq FROM native_cursors WHERE project=? AND agent=?',(project,agent)).fetchone()
@@ -659,7 +783,7 @@ class Runtime:
                     if kind=='record_restore':
                         advanced=seq
                         continue
-                    if agent not in detail.get('recipients',[]) or actor==agent or kind not in {'task_queued','message','project_message','issue_create','resolve','review','report','accept','summary_request','report_request','assign','invite','pause'}:
+                    if agent not in detail.get('wake_recipients', detail.get('recipients', [])) or actor==agent or kind not in {'task_queued','message','project_message','issue_create','resolve','review','report','accept','summary_request','report_request','assign','invite','pause'}:
                         advanced=seq
                         continue
                     if kind=='task_queued' and any(t['id']==detail.get('task_id') and t.get('archived') for t in p['tasks']):
@@ -674,9 +798,9 @@ class Runtime:
                     # at the point events become deliveries, rather than only when a
                     # job happens to already exist.
                     issue_id=detail.get('issue_id')
-                    if issue_id and kind in {'message','issue_create','invite','resolve'}:
-                        issue=next((i for i in p['issues'] if i['id']==issue_id),None)
-                        if issue is None or agent not in issue.get('members',[]):
+                    if issue_id and kind in ISSUE_SCOPED_KINDS:
+                        if agent not in issue_permissions.get(issue_id, ()):
+                            db.execute('DELETE FROM native_deferred WHERE project=? AND agent=? AND seq=?',(project,agent,seq))
                             advanced=seq
                             continue
                     if kind=='project_message':
@@ -691,6 +815,11 @@ class Runtime:
                         advanced=seq
                         continue
                     if kind=='task_queued' and agent!=p['assignments']['planner'] and not any(t['id']==detail.get('task_id') and t['owner']==agent for t in p['tasks']):
+                        advanced=seq
+                        continue
+                    if kind in {'task_queued', 'review', 'accept'} and agent == p['assignments']['executor'] and any(
+                        t['id'] == detail.get('task_id') and t.get('parallel_execution') for t in p['tasks']
+                    ):
                         advanced=seq
                         continue
                     if kind=='pause' and detail.get('paused') is not False:
@@ -755,6 +884,8 @@ class Runtime:
                     rules_block=self._decide_rules(db,agent,session,generation_db)
                     head=rules_block or rules.digest(agent)
                     prompt=head+'\n\n本次唤起的项目事件（其余状态按需读取）：\n'+json.dumps(wake,ensure_ascii=False)
+                    if p.get('discussion'):
+                        prompt += '\n当前是立项前讨论，只分析需求、案例、风险和复刻方案，并用 relay_project_message 回复原群。等用户正式确认项目后再实施。'
                     db.execute('INSERT OR IGNORE INTO native_jobs VALUES(?,?,?,?,?,?,?,?)',(uid('delivery'),project,agent,session,seq,'queued',json.dumps(dict(prompt=prompt,kind=kind,generation=generation_db,brief=wake,rules_full=bool(rules_block)),ensure_ascii=False),time.time()))
                     db.execute('DELETE FROM native_deferred WHERE project=? AND agent=? AND seq=?',(project,agent,seq))
                     advanced=max(advanced,seq)
@@ -765,8 +896,16 @@ class Runtime:
             # minutes here, and marking it uncertain mid-flight lost the result and
             # blocked the next delivery on UNIQUE(event,agent). A caller that is
             # still executing therefore renews its lease instead of racing a timer.
-            db.execute("UPDATE native_jobs SET status='uncertain' WHERE agent=? AND status='leased' AND updated<?",(agent,time.time()-LEASE_SECONDS))
+            cutoff = time.time() - LEASE_SECONDS
+            parallel.expired_receipts(db, cutoff, agent)
+            db.execute("UPDATE native_jobs SET status='uncertain' WHERE agent=? AND status='leased' AND updated<?",(agent,cutoff))
             pending=[]
+            parallel_workers = [w for w in parallel.entries(db) if w['agent'] == agent and w['session']]
+            if capable and can_resume:
+                for worker in parallel_workers:
+                    p = projects.get(worker['project'])
+                    if worker['session'] not in loaded and worker['status'] == 'running' and p and not p.get('closed'):
+                        resume[worker['session']] = worker['workspace']
             loaded={s['id'] for s in sessions}
             busy={s['id'] for s in sessions if s.get('status')=='running'}
             scheduled=set()
@@ -847,7 +986,9 @@ class Runtime:
                             # removed issue's text — the member saw content from a
                             # thread it had just been removed from.
                             or (check_issue is not None and agent not in check_issue.get('members', []))
-                            or (check_issue is None and check_detail.get('issue_id') and check_kind in {'message','issue_create','invite','resolve'})):
+                            or (check_detail.get('issue_id') and check_kind in ISSUE_SCOPED_KINDS
+                                and (agent not in issue_permissions.get(check_detail['issue_id'], ())
+                                     or agent not in check_detail.get('wake_recipients', check_detail.get('recipients', []))))):
                         stale_members.append(check_seq)
                 if stale_members:
                     remaining=[seq for seq in wake_seqs if seq not in stale_members]
@@ -877,28 +1018,71 @@ class Runtime:
                     db.execute("UPDATE native_jobs SET status='cancelled' WHERE id=?",(row[0],))
                     continue
                 model_command=body.get('kind') in {'model-catalog','model-select','create-session'}
+                managed = body.get('kind') in parallel.COMMANDS or bool(body.get('parallel_task'))
+                if managed:
+                    if not capable:
+                        continue
+                    if not parallel.launch_allowed(db, project_state, agent, row[2], body):
+                        if project_state.get('paused') and not project_state.get('closed'):
+                            continue
+                        db.execute("UPDATE native_jobs SET status='cancelled' WHERE id=?", (row[0],))
+                        parallel.job_receipt(db, row[0], row[1], body, 'failed', '板块或主会话授权已变更')
+                        continue
+                unbound_catalog=body.get('kind')=='model-catalog' and not row[1]
                 # Archiving is housekeeping, not model work: it must still run
                 # after the user closed and paused the project.
                 housekeeping=body.get('kind')=='archive-session'
                 # A user may be speaking in this native session. Never steer a
                 # collaborative notification into their active turn; keep it
                 # queued until the original application reports the session idle.
-                if row[2] in scheduled or (row[2] in busy and not housekeeping) or not projects.get(row[1]) or (projects[row[1]]['paused'] and not model_command and not housekeeping):
+                if row[2] in scheduled or (row[2] in busy and not housekeeping) or (not unbound_catalog and (not project_state or (project_state['paused'] and not model_command and not housekeeping))):
                     continue
-                if body.get('kind') not in {'create-session','archive-session'} and row[2] not in loaded:
+                pinned = project_state.get('discussion_workspaces', {}).get(agent)
+                if body.get('kind') == 'parallel-coordinate' and row[2] not in loaded and can_resume:
+                    resume[row[2]] = project_state['workspace']
+                if body.get('kind') == 'parallel-work':
+                    pinned = body['workspace']
+                    if row[2] not in loaded and can_resume:
+                        resume[row[2]] = pinned
+                if pinned and not housekeeping and not self._advertised_workspace(sessions, row[2], pinned):
                     continue
-                target_route=route(catalog.get(row[2],{}))
+                selected = project_state.get('models', {}).get(agent)
+                body.pop('model_selection', None)
+                if selected and not model_command and not housekeeping:
+                    if payload.get('app') == 'dsh' and not payload.get('project_model_selection'):
+                        # An older plugin would ignore the model override.
+                        continue
+                    body['model_selection'] = selected
+                if not unbound_catalog and body.get('kind') not in {'create-session','archive-session'} and row[2] not in loaded:
+                    if (can_resume and not model_command and row[4] is not None
+                            and (row[1], row[2]) in bindings and not project_state.get('closed')
+                            and project_state.get('workspace')):
+                        resume[row[2]] = project_state['workspace']
+                    continue
+                native = catalog.get(row[2], {})
+                if selected and not model_command and not housekeeping:
+                    target_route = route(dict(provider=selected.get('provider') or native.get('provider'),
+                                              model=selected['model']))
+                else:
+                    target_route = route(native)
                 if target_route and not model_command and not housekeeping and row[2] not in busy:
-                    if any(s['id']!=row[2] and s.get('status')=='running' and route(s)==target_route for s in catalog.values()):
+                    peers = {w['session'] for w in parallel_workers if w['project'] == row[1]
+                             and w['status'] in {'queued', 'running'}} if body.get('kind') == 'parallel-work' else set()
+                    if any(s['id']!=row[2] and s['id'] not in peers and s.get('status')=='running' and route(s)==target_route for s in catalog.values()):
                         continue
                     warming=db.execute("SELECT session,body FROM native_jobs WHERE status='leased' OR (status='delivered' AND updated>?)",(time.time()-3,)).fetchall()
-                    if any(session!=row[2] and json.loads(raw).get('route')==target_route for session,raw in warming):
+                    if any(session!=row[2] and not (session in peers and json.loads(raw).get('kind') == 'parallel-work')
+                           and json.loads(raw).get('route')==target_route for session,raw in warming):
                         continue
                     body['route']=target_route
                 scheduled.add(row[2])
                 # Stamp the binding generation into the delivery so a receipt or a
                 # stale session can be checked against the switch it belonged to.
                 body['generation']=self._generation(db,row[1],agent)
+                if body.get('kind') in parallel.COMMANDS:
+                    body['activity_floor'] = db.execute(
+                        'SELECT coalesce(max(seq),0) FROM native_activity WHERE agent=? AND session=?',
+                        (agent, row[2])).fetchone()[0]
                 db.execute("UPDATE native_jobs SET status='leased',body=?,updated=? WHERE id=?",(json.dumps(body,ensure_ascii=False),time.time(),row[0]))
                 # The delivery side needs to re-check its lease against the
                 # project and binding, and neither is inside the stored body.
@@ -906,9 +1090,56 @@ class Runtime:
                 # reads as "no project at all".
                 leased=dict(id=row[0],project=row[1],session=row[2],mode='followup',**body)
                 pending.append(leased)
-            authorized_sessions=[r[1] for r in bindings]
+            authorized_sessions=[r[1] for r in bindings] + [w['session'] for w in parallel_workers]
             paused_sessions=[session for project,session in bindings if projects.get(project,{}).get('paused')]
-        return dict(jobs=pending,observed_sessions=authorized_sessions,paused_sessions=paused_sessions)
+            paused_sessions.extend(w['session'] for w in parallel_workers
+                                   if projects.get(w['project'], {}).get('paused')
+                                   or w['status'] == 'running' and not parallel.valid(projects.get(w['project']), agent, w))
+        result = dict(jobs=pending,observed_sessions=authorized_sessions,paused_sessions=paused_sessions)
+        if agent == 'deepseek' and host.get('private_orders'):
+            with self.store.connect() as db:
+                result['private_desks'] = dict(db.execute('SELECT session,binding FROM private_desks'))
+                if result['private_desks']:
+                    if host.get('private_returns'):
+                        result['private_returns'] = [
+                            dict(session=s,binding=b,id=i,returnId=r)
+                            for s,b,i,r in db.execute("""SELECT d.session,d.binding,r.ticket,r.request
+                            FROM private_desks d JOIN private_requests r ON r.binding=d.binding
+                            WHERE json_extract(r.pending,'$.returnState')='queued' ORDER BY r.rowid""")]
+                    result['private_notices'] = [
+                        dict(session=s, binding=b, id=i, version=v)
+                        for s,b,i,v in db.execute("""SELECT d.session,d.binding,o.id,o.version
+                        FROM private_desks d JOIN private_orders o ON d.binding=o.binding
+                        WHERE o.notified=0 AND o.status IN ('answered','uncertain')
+                        AND NOT EXISTS (SELECT 1 FROM private_requests r
+                            WHERE r.ticket=o.id AND r.pending IS NOT NULL)""")]
+        if can_resume:
+            result['resume_sessions'] = [{'session': session, 'workspace': workspace}
+                                         for session, workspace in resume.items()]
+        return result
+
+    def check_parallel(self, agent, job):
+        with self.store.connect() as db:
+            row = db.execute("SELECT project,session,body FROM native_jobs WHERE id=? AND agent=? AND status='leased'",
+                             (job, agent)).fetchone()
+            if not row:
+                raise Invalid("并行派发已失效。")
+            project_id, session, raw = row
+            state = self.store._state(db.execute('SELECT body FROM workspace WHERE id=1').fetchone()[0])
+            project = next((p for p in state["projects"] if p["id"] == project_id), None)
+            body = json.loads(raw)
+            if (not (body.get("kind") in parallel.COMMANDS or body.get("parallel_task"))
+                    or not parallel.launch_allowed(db, project, agent, session, body)):
+                raise Invalid("用户授权或板块状态已变更，未派发。")
+        return {"allowed": True}
+
+    @staticmethod
+    def _advertised_workspace(sessions, session_id, expected):
+        from pathlib import Path
+
+        native = next((s for s in sessions if s['id'] == session_id), None)
+        return bool(native and native.get('workspace')
+                    and Path(native['workspace']).resolve() == Path(expected).resolve())
 
     def cancel_archived_record(self, project_id, kind, item_id, issue_id=None):
         """Revoke queued deliveries of a recycled record; leased work stays uncertain."""
@@ -926,6 +1157,7 @@ class Runtime:
 
     def receipt(self,agent,payload):
         with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT status,body FROM native_jobs WHERE id=? AND agent=?',(payload.get('id'),agent)).fetchone()
             if not row:
                 raise Invalid('派发记录不存在。')
@@ -951,11 +1183,13 @@ class Runtime:
                 detail['receipt']=str(payload.get('detail',''))[:2000]
                 detail['stale_generation']=detail.get('generation')
                 db.execute("UPDATE native_jobs SET status='uncertain',body=?,updated=? WHERE id=?",(json.dumps(detail,ensure_ascii=False),time.time(),payload['id']))
+                parallel.job_receipt(db, payload['id'], job_project[0], detail, 'uncertain', detail['receipt'])
                 return {'saved':True,'stale':True}
             detail['receipt']=str(payload.get('detail',''))[:2000]
             if isinstance(payload.get('result'),dict):
                 detail['result']=payload['result']
             db.execute('UPDATE native_jobs SET status=?,body=?,updated=? WHERE id=?',(payload['status'],json.dumps(detail,ensure_ascii=False),time.time(),payload['id']))
+            parallel.job_receipt(db, payload['id'], job_project[0], detail, payload['status'], detail['receipt'])
             # The native app actually took this wake, so the rules block it
             # carried is now part of that session's context. Later wakes send
             # only the digest until the session goes quiet or is rebound.
@@ -974,7 +1208,8 @@ class Runtime:
     def observe(self,agent,payload):
         session=payload.get('session')
         with self.store.connect() as db:
-            if not db.execute('SELECT 1 FROM native_bindings WHERE agent=? AND session=?',(agent,session)).fetchone():
+            db.execute('BEGIN IMMEDIATE')
+            if not db.execute('SELECT 1 FROM native_bindings WHERE agent=? AND session=? UNION ALL SELECT 1 FROM parallel_tasks WHERE agent=? AND session=?',(agent,session,agent,session)).fetchone():
                 raise Invalid('只接收已授权绑定会话的活动。')
             event=payload.get('event',{})
             if event.get('type') not in {'request/header','session/config','tool/call','tool/result','mcp/call','assistant/message','user/message','turn/start','turn/end','error','step'}:
@@ -996,4 +1231,5 @@ class Runtime:
                 db.execute('UPDATE native_activity SET body=? WHERE agent=? AND session=? AND seq=?',(body,agent,session,int(payload['seq'])))
             else:
                 db.execute('INSERT INTO native_activity VALUES(?,?,?,?)',(agent,session,int(payload['seq']),body))
+                parallel.observed(db, self.store, agent, session, int(payload['seq']), event)
         return {'saved':True}
