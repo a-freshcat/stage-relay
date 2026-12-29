@@ -12,6 +12,7 @@ shell rather than by reading the source:
 * running it through cmd.exe reaches `app.py` and returns that program's code.
 """
 
+import socket
 import subprocess
 import sys
 import unittest
@@ -19,6 +20,21 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER = ROOT / "启动 Stage Relay.cmd"
+DEFAULT_PORT = 4318
+LAUNCH_TIMEOUT = 60
+
+
+def panel_is_listening(port: int = DEFAULT_PORT) -> bool:
+    """True when something already answers on the launcher's default port.
+
+    Without a running panel, a bare launch would start a real server that never
+    exits (and open a window), which is what used to hang the suite.
+    """
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
 
 
 def run_launcher(*extra: str) -> tuple[int, str]:
@@ -26,6 +42,7 @@ def run_launcher(*extra: str) -> tuple[int, str]:
     completed = subprocess.run(
         ["cmd", "/c", "call", str(LAUNCHER), *extra],
         cwd=str(ROOT), capture_output=True, stdin=subprocess.DEVNULL,
+        timeout=LAUNCH_TIMEOUT,
     )
     raw = completed.stdout + completed.stderr
     return completed.returncode, raw.decode("utf-8", "replace")
@@ -79,7 +96,12 @@ class Behaviour(unittest.TestCase):
         With no stdin the offer is declined; the point is that the launcher reached
         the handover step rather than stopping at a dead end.
         """
-        code, out = run_launcher()
+        if not panel_is_listening():
+            self.skipTest("当前没有面板在跑，无法验证版本不一致分支（且裸启动会常驻，不在测试里启动）")
+        try:
+            code, out = run_launcher()
+        except subprocess.TimeoutExpired:
+            self.fail(f"已有面板时启动器应在 {LAUNCH_TIMEOUT}s 内交接或退出，而不是常驻")
         if "已在运行" not in out:
             self.skipTest("当前没有面板在跑，无法验证版本不一致分支")
         self.assertEqual(code, 0, "用户取消切换不是失败")

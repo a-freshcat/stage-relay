@@ -1,6 +1,12 @@
-# Stage Relay 0.3.0 · 多 Agent 协作台（Codex + DSH + Antigravity）
+# Stage Relay 0.3.1 · 多 Agent 协作台（Codex + DSH + Antigravity）
 
 由你指定成员和职责，面板把工作交给原应用中的真实 Agent 执行。针对 Codex、DSH（DeepSeek Harness）与 Antigravity 的 2～3 人日常协作与私密工单场景持续打磨；面板不直接调用模型 API，也不替 Agent 决定结论。
+
+## 0.3.1 主要更新
+
+- **3 档高区分度音效提醒与未读提示**：不弹打扰屏幕的系统横幅，改为声音优先的轻量提醒中心——顶栏右侧新增提醒铃铛（带未读角标与窗口标题未读计数），按「**正常通知** / **任务完成** / **中止与停滞**」3 档重要度拉开音区、节奏与音色区分度；内置高区分 Web Audio 合成音（可调音量、分档试听）与 Windows 系统音可选/自动兜底（`POST /api/notify/sound`），支持 30 秒同类防刷屏、仅未聚焦响铃、最近提醒一键直达对应项目/议题/私密工单。
+- **宽屏/窄屏顶栏自适应修复**：优化 820px～1560px 宽度下的顶栏排版，防止窄屏下右侧按钮与提醒铃铛溢出。
+- **测试稳定性修复**：修复 `tests/test_launcher.py` 在未运行常驻面板时裸启动导致整套测试挂起的问题，全量测试套件无需再跳过该用例。
 
 ## 0.3.0 主要更新
 
@@ -55,7 +61,7 @@ python build_desktop.py
 在 Windows 上，可以从仓库根目录运行以下命令创建桌面上的 **Stage Relay** 快捷方式。双击图标启动桌面版。将示例路径换成实际的 `Stage Relay.exe` 路径。
 
 ```powershell
-.\New-StageRelayShortcut.ps1 -ExePath '.\release\StageRelay-0.3.0\Stage Relay\Stage Relay.exe'
+.\New-StageRelayShortcut.ps1 -ExePath '.\release\StageRelay-0.3.1\Stage Relay\Stage Relay.exe'
 ```
 
 如果平时使用明确指定的数据目录，创建快捷方式时也传入 `-DataDir`，例如 `-DataDir '.\data-live'`。该目录须已存在并包含 `workspace.sqlite3`。升级后用新 EXE 路径重新运行命令即可更新桌面快捷方式。

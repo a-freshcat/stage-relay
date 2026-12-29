@@ -70,7 +70,7 @@ const FileReader = class { readAsDataURL() { this.onerror?.(new Error('unused'))
 `;
 
 const epilogue = `
-globalThis.__probe = {ui, state: () => state, overview, date, datetime, closedRail, execLog, cards, progress, timeline, settingsPage, bootMessage, forgetProject, cleanupPreview, closeProject, chat, currentThread, node, document, listeners, poll, syncEventsOnce, patchRegions, syncStatusText, nativeInfo, roleStatus, presence, projectEffortField, discussionPage, sessionPicker, decisions, openStage, openStages, render, renderKey, actions, comparableState, issueCard, issuesPage, mentionCount, settleMentions, openMention, reportCard, openReports, audienceTag, tasks};
+globalThis.__probe = {ui, state: () => state, overview, date, datetime, closedRail, execLog, cards, progress, timeline, settingsPage, bootMessage, forgetProject, cleanupPreview, closeProject, chat, currentThread, node, document, listeners, poll, syncEventsOnce, patchRegions, syncStatusText, nativeInfo, roleStatus, presence, projectEffortField, discussionPage, sessionPicker, decisions, openStage, openStages, render, renderKey, actions, comparableState, issueCard, issuesPage, mentionCount, settleMentions, openMention, reportCard, openReports, audienceTag, tasks, alerts, handleIncomingAlerts, updateAlertUi};
 export {};
 `;
 
@@ -961,6 +961,56 @@ await (async () => {
   probe.actions['private-set-meta']({dataset: {binding: 'desk_s5', ticket: 'ord_ans', group: '登录态重构', step: '1/3'}});
   check('归入需求组弹窗带已有分组联想与防泄露提示', probe.node('#modal').innerHTML.includes('归入需求组') && probe.node('#modal').innerHTML.includes('pd-group-list') && probe.node('#modal').innerHTML.includes('绝不会发给 Codex 或 Antigravity'));
   probe.actions['close-modal']();
+
+  // Step 6 assertions: Audio-first alert bell, native popover settings, unread title badge & jump-to-source.
+  probe.alerts.resetForTest();
+  probe.alerts.updatePrefs({ enabled: true, engine: 'synth', volume: 0.6, onlyWhenUnfocused: false });
+  probe.ui.page = 'overview';
+  probe.ui.project = stepProject.id;
+  probe.render();
+  check('顶栏渲染音效提醒铃铛并绑定原生 popover',
+    probe.node('#app').innerHTML.includes('data-region="alert-bell"') &&
+    probe.node('#app').innerHTML.includes('popovertarget="alert-panel"') &&
+    probe.node('#alert-panel').innerHTML.includes('高区分合成音') &&
+    probe.node('#alert-panel').innerHTML.includes('正常通知') &&
+    probe.node('#alert-panel').innerHTML.includes('任务完成') &&
+    probe.node('#alert-panel').innerHTML.includes('中止 / 停滞') &&
+    probe.node('#alert-panel').innerHTML.includes('data-action="alert-test"'));
+  check('初始渲染无未读提醒且标题不带未读前缀',
+    probe.alerts.unreadCount() === 0 && !probe.document.title.startsWith('('));
+
+  const prevSnap = JSON.parse(JSON.stringify(probe.state()));
+  // Seed real pre-existing stalls by running a no-op transition first and clearing it.
+  probe.handleIncomingAlerts(prevSnap, prevSnap);
+  probe.alerts.markAllRead();
+  probe.updateAlertUi(true);
+
+  const nextSnap = JSON.parse(JSON.stringify(prevSnap));
+  const targetProj = nextSnap.projects.find(p => p.id === stepProject.id);
+  const runningTask = targetProj.tasks.find(t => !t.archived && t.status !== 'review');
+  if (runningTask) runningTask.status = 'review';
+  const freshAlerts = probe.handleIncomingAlerts(prevSnap, nextSnap);
+  check('增量任务进入待核验时生成完成档未读提醒并更新标题栏计数',
+    freshAlerts.length === 1 &&
+    freshAlerts[0].tone === 'complete' &&
+    probe.alerts.unreadCount() === 1 &&
+    probe.document.title.startsWith('(1) ') &&
+    probe.node('#alert-panel').innerHTML.includes('板块已完成 · 待核验') &&
+    probe.node('#alert-panel').innerHTML.includes('data-action="alert-jump"'),
+    `fresh=${freshAlerts.length} unread=${probe.alerts.unreadCount()} title=${probe.document.title}`);
+
+  const firstAlert = probe.alerts.inbox[0];
+  probe.actions['alert-jump']({ dataset: { alertId: firstAlert.id } });
+  check('点击提醒条目直达目标并清除该条未读计数',
+    probe.alerts.unreadCount() === 0 && !probe.document.title.startsWith('('),
+    `unread=${probe.alerts.unreadCount()} title=${probe.document.title}`);
+
+  probe.actions['alert-engine']({ dataset: { engine: 'system' } });
+  check('可切换为 Windows 系统音模式并更新面板状态',
+    probe.alerts.prefs.engine === 'system' &&
+    probe.node('#alert-panel').innerHTML.includes('跟随系统提示音量'));
+  probe.alerts.updatePrefs({ engine: 'synth' });
+  probe.alerts.resetForTest();
 
   probe.state().private_desks = origDesks;
   probe.state().projects = origProjects;

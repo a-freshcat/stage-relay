@@ -53,6 +53,30 @@ AGENT_ACTIONS = {"connect", "progress", "report", "review", "issue_create", "mes
                  # The reporter writes the follow-up report, so these are member
                  # actions by nature; the role check lives in the store.
                  "report_submit", "report_fail"}
+VALID_SOUND_TONES = frozenset({"normal", "complete", "alert"})
+
+
+def play_windows_sound(tone: str) -> dict:
+    """Play a distinct 3-tier Windows system sound via stdlib winsound."""
+    if os.name != "nt":
+        return {"played": False, "engine": "unsupported", "tone": tone}
+    try:
+        import winsound
+        if tone == "alert":
+            winsound.MessageBeep(winsound.MB_ICONHAND)
+        elif tone == "complete":
+            try:
+                winsound.PlaySound(
+                    "SystemAsterisk",
+                    winsound.SND_ALIAS | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
+                )
+            except RuntimeError:
+                winsound.MessageBeep(winsound.MB_ICONASTERISK)
+        else:
+            winsound.MessageBeep(winsound.MB_OK)
+        return {"played": True, "engine": "winsound", "tone": tone}
+    except Exception as exc:
+        return {"played": False, "engine": "winsound", "tone": tone, "reason": str(exc)}
 
 
 class PanelServer(ThreadingHTTPServer):
@@ -76,6 +100,7 @@ class PanelServer(ThreadingHTTPServer):
         self.session_secret = secrets.token_urlsafe(32)
         self.events_stop = threading.Event()
         self.events_cond = threading.Condition()
+        self.sound_player = play_windows_sound
         self.credentials_lock = threading.Lock()
         self.credentials_path = store.path.parent / "bridge-credentials.json"
         self.credentials = {}
@@ -789,6 +814,11 @@ class Handler(BaseHTTPRequestHandler):
                         self.server.codex.request_connect(reviewer['id'])
                 self.server.notify_change()
                 self.json({"result": result, "state": self.server.store.snapshot()})
+            elif path == "/api/notify/sound":
+                tone = body.get("tone", "normal")
+                if not isinstance(tone, str) or tone not in VALID_SOUND_TONES:
+                    raise Invalid("不支持的提示音类型。")
+                self.json(self.server.sound_player(tone))
             elif path == "/api/upload":
                 name = body.get("name")
                 if not isinstance(name, str) or not name.strip() or len(name) > 200:

@@ -1,10 +1,11 @@
 import { appClass } from './js/colors.js';
 import { renderMemberStrip, syncLatestActivityDom } from './js/members.js';
-import { renderProgress, renderBoard, classifyTask } from './js/board.js';
+import { renderProgress, renderBoard, classifyTask, detectStall } from './js/board.js';
 import { renderTimeline } from './js/timeline.js';
 import { renderTaskRefChips } from './js/linking.js';
 import { STANCE_META, renderStanceBadge, renderReplyQuote, renderAgendaCard, renderOrderBar, renderConvergeDraftBanner, renderComposerExtras } from './js/discussion.js';
 import { renderPrivateDeskPage, privateAttentionCount } from './js/private_desk.js';
+import { createAlertController, renderAlertBell, renderAlertPopover } from './js/alerts.js';
 
 const $ = (s, root = document) => root.querySelector(s);
 const esc = (value = '') => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -39,6 +40,8 @@ const paths = {
   link:'m10 13 4-4 M8 16l-2 2a4 4 0 0 1-6-6l5-5a4 4 0 0 1 6 0 M16 8l2-2a4 4 0 0 1 6 6l-5 5a4 4 0 0 1-6 0',
   download:'M12 3v12 m-5-5 5 5 5-5 M4 17v4h16v-4',
   copy:'M8 8h13v13H8z M16 8V3H3v13h5',
+  bell:'M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9 M13.73 21a2 2 0 0 1-3.46 0',
+  bellOff:'M13.73 21a2 2 0 0 1-3.46 0 M18.63 13A17.89 17.89 0 0 1 18 8 A6 6 0 0 0 9.33 2.67 M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14 M1 1l22 22',
 };
 const icon = name => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[name] || paths.circle}"/></svg>`;
 const roles = {planner:'方案设计 · 进度监督', executor:'方案执行 · 代码输出', reporter:'成果汇总'};
@@ -62,6 +65,11 @@ const ui = {
   privateFilter:'all', privateExpanded:{}, privateSettingsOpen:{},
   choices:{}, drafts:{}, files:{}, cleanupPlan:null, offline:false, polling:false, submitting:false, composing:false, pendingRender:false, execOpen:false,
 };
+const alerts = createAlertController({
+  storage: localStorage,
+  fetchFn: (...args) => fetch(...args),
+  documentRef: document,
+});
 const isGlobalPage = () => !ui.standalone && globalPages.includes(ui.page);
 const current = () => state?.projects.find(p => p.id === ui.project) || state?.projects.find(p => !p.demo) || state?.projects[0];
 const member = id => state.agents.find(a => a.id === id);
@@ -678,6 +686,80 @@ function projectHeader(p) {
   return `<span class="top-divider"></span><span class="project-name" title="${esc(p.title)}">${p.discussion?'讨论':'项目'}：${esc(p.title)}</span>${headerStats}${p.demo ? '<button class="demo-badge demo-reset" data-action="reset-demo" title="重置演示场景">演示任务 ↺</button>' : ''}<span class="spacer"></span><span class="version">Codex + DSH${state.app_version ? ` · v${esc(state.app_version)}` : ""}</span>${btn('open-project-chat',(p.discussion?'讨论群聊':'项目群聊') + (p.chat?.length ? ' '+p.chat.length : '') + (mentionCount(p,'project') ? ` · @${mentionCount(p,'project')} 未读` : ''),'chat','ghost')}${p.closed ? `<span class="badge">已结束 · 只读</span>${!p.demo ? btn('forget-project','移入回收区','archive','ghost') : ''}` : `${btn('pause',p.paused ? '恢复派发' : '暂停全部',p.paused ? 'play' : 'pause')}${!p.demo ? btn('close-project','结束任务','check','ghost') : ''}`}`;
 }
 
+function updateDocumentTitle() {
+  if (!state) return;
+  const globalPage = isGlobalPage();
+  const p = current();
+  const globalTitle = ui.page === 'private' ? 'DSH 私密工单' : '成员与分工';
+  const base = `${globalPage ? globalTitle : (p?.title || 'Stage Relay')} · Stage Relay`;
+  const unread = alerts.unreadCount();
+  document.title = unread ? `(${unread}) ${base}` : base;
+}
+
+function syncAlertPanel(force = false) {
+  const panel = $('#alert-panel');
+  if (!panel) return;
+  if (!force && document.activeElement?.dataset?.alertVolume) return;
+  panel.innerHTML = renderAlertPopover(alerts, { esc, icon, date });
+}
+
+function updateAlertUi(forcePanel = false) {
+  const slot = $('[data-region="alert-bell"]');
+  if (slot) slot.innerHTML = renderAlertBell(alerts, { icon, esc });
+  syncAlertPanel(forcePanel);
+  updateDocumentTitle();
+}
+
+function handleIncomingAlerts(prevState, nextState) {
+  if (!prevState || !nextState) return [];
+  const fresh = alerts.ingestTransition(prevState, nextState, { detectStall, toDate });
+  if (fresh.length) updateAlertUi();
+  return fresh;
+}
+
+function checkStallAlerts() {
+  if (!state || ui.offline) return [];
+  const fresh = alerts.checkStalls(state, { detectStall, toDate });
+  if (fresh.length) updateAlertUi();
+  return fresh;
+}
+
+function jumpToAlert(item) {
+  const t = item?.target;
+  if (!t || !state) return;
+  if (t.kind === 'private') {
+    ui.page = 'private';
+    ui.privateFilter = 'all';
+    if (t.ticketId && !String(t.ticketId).startsWith('draft:')) {
+      ui.privateExpanded[t.ticketId] = true;
+    }
+    render();
+    return;
+  }
+  if (t.projectId && state.projects.some(p => p.id === t.projectId)) {
+    ui.project = t.projectId;
+    localStorage.setItem('relay.project', ui.project);
+  }
+  ui.page = 'overview';
+  if (t.kind === 'chat') {
+    ui.chat = true;
+    ui.chatMode = t.mode === 'issue' && t.issueId ? 'issue' : 'project';
+    ui.issue = ui.chatMode === 'issue' ? t.issueId : null;
+    saveChat();
+    render();
+    const scroller = $('#chat-scroll');
+    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+    settleMentions();
+    return;
+  }
+  saveChat();
+  render();
+  if (t.taskId) {
+    const card = document.querySelector?.(`[data-task-card="${t.taskId}"]`);
+    card?.scrollIntoView?.({ block: 'center' });
+  }
+}
+
 function render() {
   if (!state) return;
   const p = current();
@@ -692,15 +774,15 @@ function render() {
   const oldCanvas = $('.canvas')?.scrollTop || 0;
   document.body.classList.toggle('standalone',ui.standalone);
   document.body.classList.toggle('is-offline',ui.offline);
-  const globalTitle = ui.page === 'private' ? 'DSH 私密工单' : '成员与分工';
-  document.title = `${globalPage ? globalTitle : p.title} · Stage Relay`;
+  updateDocumentTitle();
   const openCount = globalPage ? 0 : p.issues.filter(i => i.status === 'open').length;
   const mentionTotal = globalPage ? 0 : p.mention_total || 0;
   if (ui.standalone) {
     $('#app').innerHTML = `<div class="layout">${chat(p) || '<div class="empty">找不到会话，请返回任务总览。</div>'}</div>`;
   } else {
-    $('#app').innerHTML = `<div class="layout"><aside class="sidebar"><div class="brand"><img src="/assets/relay.svg" alt=""><span>Stage Relay</span></div><nav class="nav" aria-label="主导航">${[['overview','任务总览','tasks'],['members','成员与分工','users'],['issues','议题群聊','chat'],['deliveries','交付记录','file'],['settings','设置与占用','layers']].map(([page,label,ico]) => `<button data-action="nav" data-page="${page}" class="${ui.page === page ? 'active' : ''}" title="${label}" ${ui.page === page ? 'aria-current="page"' : ''}>${icon(ico)}<span>${label}</span>${page === 'issues' ? `<span data-region="issues-badge">${(openCount || mentionTotal) ? `<b class="count${mentionTotal ? ' mention' : ''}"${mentionTotal ? ` title="${mentionTotal} 条提到你的未读消息"` : ''}>${mentionTotal ? `@${mentionTotal}` : openCount}</b>` : ''}</span>` : ''}</button>`).join('')}<button data-action="private-desk" ${ui.page === 'private' ? 'class="active" aria-current="page"' : ''} title="${privateDeskLabel}" aria-label="${privateDeskLabel}">${icon("link")}<span>${privateDeskLabel}</span><span data-region="private-badge">${privateBadge()}</span></button></nav><div class="projects"><span class="eyebrow">${globalPage ? '项目列表' : '当前项目'}</span>${state.projects.map(project => `<div class="project-row"><button class="project-link ${!globalPage && p.id === project.id ? 'active' : ''}" data-action="project" data-project="${project.id}" title="${esc(project.title)}">${icon(project.discussion?'chat':'folder')}<span>${esc(project.title)}</span>${project.demo ? '<small class="demo-dot">演示</small>' : ''}</button>${globalPage || project.demo ? '' : `<button class="project-remove" data-action="project-retire" data-project="${project.id}" title="把这条项目记录移入回收区（可恢复）" aria-label="移入回收区">${icon('archive')}</button>`}</div>`).join('')}</div><div class="sidebar-bottom"><button class="new-project" data-action="new-project" title="新建任务">${icon('plus')}新建任务</button><button class="new-project new-discussion" data-action="new-discussion">${icon('chat')}新建讨论群聊</button><div class="local-status"><i class="dot${ui.offline ? ' off' : ''}"></i><span data-sync-sidebar>${ui.offline ? '连接中断 · 正在重连' : `${esc(syncStatusText())} · 自动保存`}</span></div></div></aside><div class="shell"><header class="topbar"><span class="topbar-title">多 Agent 协作台</span>${globalPage ? '<span class="top-divider"></span><span class="global-context">全局管理</span><span class="spacer"></span>' : `<div class="header-slot" data-region="header">${projectHeader(p)}</div>`}<span class="sync-pill${ui.offline ? ' is-offline' : ''}" data-region="sync-status" title="实时同步状态"><i class="dot${ui.offline ? ' off' : ''}" aria-hidden="true"></i><span data-sync-text>${esc(syncStatusText())}</span></span><span class="user"><span class="avatar-user">我</span><span>${globalPage ? '我' : '我 · 群主'}</span></span></header>${ui.offline ? '<div class="offline-banner">暂时无法连接本地服务。页面内容为上次保存的数据，正在尝试恢复连接。</div>' : ''}<div class="main-frame"><main class="canvas">${ui.page === 'private' ? privateDeskPage() : ui.page === 'members' ? memberPage() : p.discussion && ui.page !== 'settings' ? discussionPage(p) : ui.page === 'issues' ? issuesPage(p) : ui.page === 'deliveries' ? deliveries(p) : ui.page === 'settings' ? settingsPage(p) : overview(p)}</main>${!globalPage && ui.chat ? chat(p) : ''}</div></div></div>`;
+    $('#app').innerHTML = `<div class="layout"><aside class="sidebar"><div class="brand"><img src="/assets/relay.svg" alt=""><span>Stage Relay</span></div><nav class="nav" aria-label="主导航">${[['overview','任务总览','tasks'],['members','成员与分工','users'],['issues','议题群聊','chat'],['deliveries','交付记录','file'],['settings','设置与占用','layers']].map(([page,label,ico]) => `<button data-action="nav" data-page="${page}" class="${ui.page === page ? 'active' : ''}" title="${label}" ${ui.page === page ? 'aria-current="page"' : ''}>${icon(ico)}<span>${label}</span>${page === 'issues' ? `<span data-region="issues-badge">${(openCount || mentionTotal) ? `<b class="count${mentionTotal ? ' mention' : ''}"${mentionTotal ? ` title="${mentionTotal} 条提到你的未读消息"` : ''}>${mentionTotal ? `@${mentionTotal}` : openCount}</b>` : ''}</span>` : ''}</button>`).join('')}<button data-action="private-desk" ${ui.page === 'private' ? 'class="active" aria-current="page"' : ''} title="${privateDeskLabel}" aria-label="${privateDeskLabel}">${icon("link")}<span>${privateDeskLabel}</span><span data-region="private-badge">${privateBadge()}</span></button></nav><div class="projects"><span class="eyebrow">${globalPage ? '项目列表' : '当前项目'}</span>${state.projects.map(project => `<div class="project-row"><button class="project-link ${!globalPage && p.id === project.id ? 'active' : ''}" data-action="project" data-project="${project.id}" title="${esc(project.title)}">${icon(project.discussion?'chat':'folder')}<span>${esc(project.title)}</span>${project.demo ? '<small class="demo-dot">演示</small>' : ''}</button>${globalPage || project.demo ? '' : `<button class="project-remove" data-action="project-retire" data-project="${project.id}" title="把这条项目记录移入回收区（可恢复）" aria-label="移入回收区">${icon('archive')}</button>`}</div>`).join('')}</div><div class="sidebar-bottom"><button class="new-project" data-action="new-project" title="新建任务">${icon('plus')}新建任务</button><button class="new-project new-discussion" data-action="new-discussion">${icon('chat')}新建讨论群聊</button><div class="local-status"><i class="dot${ui.offline ? ' off' : ''}"></i><span data-sync-sidebar>${ui.offline ? '连接中断 · 正在重连' : `${esc(syncStatusText())} · 自动保存`}</span></div></div></aside><div class="shell"><header class="topbar"><span class="topbar-title">多 Agent 协作台</span>${globalPage ? '<span class="top-divider"></span><span class="global-context">全局管理</span><span class="spacer"></span>' : `<div class="header-slot" data-region="header">${projectHeader(p)}</div>`}<span class="sync-pill${ui.offline ? ' is-offline' : ''}" data-region="sync-status" title="实时同步状态"><i class="dot${ui.offline ? ' off' : ''}" aria-hidden="true"></i><span data-sync-text>${esc(syncStatusText())}</span></span><span class="alert-bell-slot" data-region="alert-bell">${renderAlertBell(alerts, { icon, esc })}</span><span class="user"><span class="avatar-user">我</span><span>${globalPage ? '我' : '我 · 群主'}</span></span></header>${ui.offline ? '<div class="offline-banner">暂时无法连接本地服务。页面内容为上次保存的数据，正在尝试恢复连接。</div>' : ''}<div class="main-frame"><main class="canvas">${ui.page === 'private' ? privateDeskPage() : ui.page === 'members' ? memberPage() : p.discussion && ui.page !== 'settings' ? discussionPage(p) : ui.page === 'issues' ? issuesPage(p) : ui.page === 'deliveries' ? deliveries(p) : ui.page === 'settings' ? settingsPage(p) : overview(p)}</main>${!globalPage && ui.chat ? chat(p) : ''}</div></div></div>`;
   }
+  syncAlertPanel();
   if ($('.canvas')) $('.canvas').scrollTop = oldCanvas;
   const newChat = $('#chat-scroll');
   if (newChat) newChat.scrollTop = !scroll || scroll.bottom ? newChat.scrollHeight : scroll.top;
@@ -2021,6 +2103,27 @@ const actions = {
     if (t) ui.drafts[t.id] = (ui.drafts[t.id] || '') + `@${ambiguous ? id : label} `;
     closeModal(); render(); $('#chat-input')?.focus();
   },
+  'alert-engine':el => {
+    alerts.unlockAudio();
+    alerts.updatePrefs({ engine: el.dataset.engine === 'system' ? 'system' : 'synth' });
+    updateAlertUi(true);
+    alerts.playTone('normal', { force: true });
+  },
+  'alert-test':el => {
+    alerts.unlockAudio();
+    alerts.playTone(el.dataset.tone || 'normal', { force: true });
+  },
+  'alert-clear-unread':() => {
+    alerts.markAllRead();
+    updateAlertUi(true);
+  },
+  'alert-jump':el => {
+    const item = alerts.findItem(el.dataset.alertId);
+    if (!item) return;
+    alerts.markRead(item.id);
+    jumpToAlert(item);
+    updateAlertUi(true);
+  },
 };
 
 // A rebuild between mousedown and mouseup removes the pressed element, so the
@@ -2029,6 +2132,7 @@ const actions = {
 // lands on something else, resolve the action from that record.
 let pressedAction = null;
 document.addEventListener('pointerdown',event => {
+  alerts.unlockAudio();
   const el = event.target.closest?.('[data-action]');
   pressedAction = el && !el.disabled
     ? {action: el.dataset.action, dataset: {...el.dataset}, at: Date.now()}
@@ -2044,7 +2148,7 @@ document.addEventListener('click',async event => {
   pressedAction = null;
   if (!el || el.disabled) return;
   const pop = el.closest?.('[popover]');
-  if (pop && typeof pop.hidePopover === 'function') {
+  if (pop && !el.dataset?.keepPopover && typeof pop.hidePopover === 'function') {
     try { pop.hidePopover(); } catch {}
   }
   const action = actions[el.dataset.action];
@@ -2062,6 +2166,14 @@ document.addEventListener('submit',async event => {
 });
 document.addEventListener('input',event => {
   if (event.target.id === 'chat-input') {const t=currentThread();if(t)ui.drafts[t.id]=event.target.value;}
+  if (event.target.dataset?.alertVolume) {
+    const pct = Number(event.target.value);
+    if (Number.isFinite(pct)) {
+      alerts.updatePrefs({ volume: pct / 100 });
+      const lbl = $('#alert-panel')?.querySelector?.('label[for="alert-vol-range"]');
+      if (lbl) lbl.textContent = `音量 ${Math.round(alerts.prefs.volume * 100)}%`;
+    }
+  }
 });
 document.addEventListener('compositionstart',event => {
   if (event.target.id === 'chat-input') ui.composing=true;
@@ -2083,7 +2195,12 @@ document.addEventListener('toggle',event => {
     if (event.target.open) ui.openMembers.add(memberId);
     else ui.openMembers.delete(memberId);
   }
-  if (event.target.classList?.contains('pd-popover-menu') && event.newState === 'open' && !globalThis.CSS?.supports?.('position-area: block-end')) {
+  if (event.target.id === 'alert-panel' && event.newState === 'open') {
+    alerts.unlockAudio();
+    syncAlertPanel(true);
+  }
+  const isAnchoredPopover = event.target.classList?.contains('pd-popover-menu') || event.target.id === 'alert-panel';
+  if (isAnchoredPopover && event.newState === 'open' && !globalThis.CSS?.supports?.('position-area: block-end')) {
     const pop = event.target;
     const trigger = document.querySelector(`[popovertarget="${pop.id}"]`);
     if (trigger && typeof trigger.getBoundingClientRect === 'function') {
@@ -2111,13 +2228,32 @@ document.addEventListener('change',event => {
   const el = event.target;
   if (el.dataset.choice) {ui.choices[el.dataset.choice]=el.value;render();}
   if (el.dataset.resolveArchive) {ui.resolveArchive[el.dataset.resolveArchive]=el.checked;}
+  if (el.dataset.alertPref) {
+    alerts.unlockAudio();
+    alerts.updatePrefs({ [el.dataset.alertPref]: el.checked });
+    updateAlertUi(true);
+    if (el.dataset.alertPref === 'enabled' && el.checked) alerts.playTone('normal', { force: true });
+    return;
+  }
+  if (el.dataset.alertCat) {
+    alerts.updatePrefs({ categories: { [el.dataset.alertCat]: el.checked } });
+    updateAlertUi(true);
+    return;
+  }
+  if (el.dataset.alertVolume) {
+    alerts.unlockAudio();
+    alerts.playTone('normal', { force: true });
+    return;
+  }
   if (el.id === 'needs-decision') {
     $('#decision-fields').hidden=!el.checked;
     $('#decision-fields').querySelectorAll('input,textarea').forEach(input => input.required=el.checked);
   }
 });
 document.addEventListener('keydown',event => {
-  if (event.key === 'Escape' && !event.isComposing && !modal.open && !ui.standalone && !isGlobalPage()) {ui.chat=false;saveChat();render();}
+  alerts.unlockAudio();
+  const alertOpen = $('#alert-panel')?.matches?.(':popover-open');
+  if (event.key === 'Escape' && !event.isComposing && !modal.open && !alertOpen && !ui.standalone && !isGlobalPage()) {ui.chat=false;saveChat();render();}
   if (!event.isComposing && event.key === 'Enter' && (event.ctrlKey || event.metaKey) && event.target.id === 'chat-input') {event.preventDefault();sendMessage().catch(error => toast(error.message,true));}
 });
 $('#attachment-input').addEventListener('change',async event => {
@@ -2300,8 +2436,10 @@ async function syncEventsOnce(waitSeconds = 8) {
   if (data.activity_hash) ui.activityHash = data.activity_hash;
 
   if (wasOffline) {
+    const prevState = state;
     document.body.classList?.toggle?.('is-offline', false);
     if (data.state) state = data.state;
+    if (data.state && prevState) handleIncomingAlerts(prevState, state);
     if (!ui.composing && document.activeElement?.id !== 'chat-input') render();
     else ui.pendingRender = true;
     return { changed: true, mode: 'reconnected' };
@@ -2317,11 +2455,13 @@ async function syncEventsOnce(waitSeconds = 8) {
     return renderKey([d?.private_desks,host?.online,host?.private_orders,host?.private_returns,host?.sessions?.map(s=>[s.id,s.title])]);
   };
   const prevDesk = deskKey(state);
+  const prevState = state;
   if (data.state) {
     state = data.state;
   } else if (data.activity && state?.runtime) {
     state.runtime = { ...state.runtime, activity: data.activity };
   }
+  if (data.state && prevState) handleIncomingAlerts(prevState, state);
   if (modal.open && prevDesk !== deskKey(state)) {
     const title = $('#modal-title')?.textContent;
     if (title === '绑定 DSH 主管' && !modal.querySelector('select')?.value) bindPrivateDesk();
@@ -2371,7 +2511,9 @@ async function poll() {
       return renderKey([data?.private_desks,host?.online,host?.private_orders,host?.private_returns,host?.sessions?.map(s=>[s.id,s.title])]);
     };
     const privateChanged = deskKey(state) !== deskKey(next);
+    const prevState = state;
     state = next; ui.offline = false; ui.lastSyncedAt = Date.now();
+    if (prevState) handleIncomingAlerts(prevState, state);
     if (typeof state.revision === 'number') ui.lastSeq = Math.max(ui.lastSeq, state.revision);
     if (state.runtime_hash) ui.runtimeHash = state.runtime_hash;
     if (state.activity_hash) ui.activityHash = state.activity_hash;
@@ -2405,6 +2547,7 @@ try {
   ui.runtimeHash = state.runtime_hash || '';
   ui.activityHash = state.activity_hash || '';
   ui.lastSyncedAt = Date.now();
+  alerts.seedBaseline(state, { detectStall, toDate });
   const p = current();
   if (!p && !ui.standalone && !isGlobalPage()) ui.page = 'private';
   ui.project=p?.id || null;
@@ -2416,6 +2559,7 @@ try {
   saveChat();
   render();
   setInterval(updateSyncBadge, 1000);
+  setInterval(checkStallAlerts, 30000);
   startEventLoop();
   if (ui.page === 'settings') refreshStorage().catch(error => toast(error.message,true));
 } catch(error) {
