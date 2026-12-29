@@ -53,21 +53,30 @@ const __responses = ${JSON.stringify({
   executed: {project: closed.id, root: 'C:/tmp/recovery/x', moved: [{path: 'a'}], skipped: [], failed: []},
 })};
 const fetch = async (path) => {
+  if (path.startsWith('/api/events')) {
+    if (globalThis.__eventsResponse) {
+      const res = typeof globalThis.__eventsResponse === 'function' ? globalThis.__eventsResponse(path) : globalThis.__eventsResponse;
+      return {ok: true, status: 200, json: async () => res};
+    }
+    return {ok: false, status: 404, json: async () => ({error: 'not found'})};
+  }
   const key = path.startsWith('/api/cleanup/preview') ? 'preview'
     : path === '/api/cleanup/execute' ? 'executed'
     : path === '/api/project/close' ? 'closed' : 'state';
-  return {ok: true, json: async () => __responses[key]};
+  return {ok: true, status: 200, json: async () => __responses[key]};
 };
 const navigator = {clipboard: {writeText: async () => {}}};
 const FileReader = class { readAsDataURL() { this.onerror?.(new Error('unused')); } };
 `;
 
 const epilogue = `
-globalThis.__probe = {ui, state: () => state, overview, date, datetime, closedRail, execLog, cards, settingsPage, bootMessage, forgetProject, cleanupPreview, closeProject, chat, currentThread, node, document, listeners, poll, nativeInfo, roleStatus, presence, effortField, decisions, openStage, openStages, render, renderKey, actions, comparableState, issueCard, issuesPage, mentionCount, settleMentions, openMention, reportCard, openReports, cards, audienceTag, tasks};
+globalThis.__probe = {ui, state: () => state, overview, date, datetime, closedRail, execLog, cards, progress, timeline, settingsPage, bootMessage, forgetProject, cleanupPreview, closeProject, chat, currentThread, node, document, listeners, poll, syncEventsOnce, patchRegions, syncStatusText, nativeInfo, roleStatus, presence, projectEffortField, discussionPage, sessionPicker, decisions, openStage, openStages, render, renderKey, actions, comparableState, issueCard, issuesPage, mentionCount, settleMentions, openMention, reportCard, openReports, audienceTag, tasks};
 export {};
 `;
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const jsBase = new URL('../web/js/', import.meta.url).href;
+const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8')
+  .replace(/from\s+['"]\.\/js\/([^'"]+)['"]/g, (_, file) => `from '${jsBase}${file}'`);
 const moduleBytes = Buffer.from([prelude, source, epilogue].join('\n'), 'utf8');
 await import('data:text/javascript;base64,' + moduleBytes.toString('base64'));
 const probe = globalThis.__probe;
@@ -221,11 +230,22 @@ check('移入回收区说明会先结束项目', withRecycle.includes('先结束
 // rather than offering a value the app would refuse.
 const withEfforts = [{provider:'p',model:'m',label:'P / M',efforts:['low','medium','high'],effortDefault:'medium'}];
 const noEfforts = [{provider:'p',model:'plain',label:'P / Plain'}];
-const effortHtml = probe.effortField(withEfforts, 0);
-check('思考深度选择器按路由渲染', effortHtml.includes('思考深度') && effortHtml.includes('name="native_effort"'));
+const effortHtml = probe.projectEffortField('codex', withEfforts[0], {reasoningEffort:'medium'});
+check('思考深度选择器按路由渲染', effortHtml.includes('思考深度') && effortHtml.includes('data-project-effort="codex"'));
 check('思考深度默认选中路由默认值', /<option value="medium" selected>/.test(effortHtml));
 check('思考深度列出全部受支持值', ['low','medium','high'].every(e => effortHtml.includes(`value="${e}"`)));
-check('无推理能力的路由不显示思考深度', probe.effortField(noEfforts, 0) === '');
+check('无推理能力的路由不显示思考深度', probe.projectEffortField('codex', noEfforts[0], {}) === '');
+
+const candidateSession = {id:'native-session-opaque-id', title:'首页复刻讨论', workspace:'C:/qa/design', status:'idle', model:'native-model'};
+const picker = probe.sessionPicker('codex', [candidateSession], candidateSession.id, true);
+check('会话选择显示标题与工作区，并折叠完整 ID',
+  picker.includes('首页复刻讨论') && picker.includes('C:/qa/design') &&
+  picker.includes('<summary>会话 ID</summary><code>native-session-opaque-id</code>'));
+const discussion = {...open, discussion:true, discussion_members:['codex','deepseek'], assignments:{}, workspace:'C:/qa/design'};
+const discussionHtml = probe.discussionPage(discussion);
+check('立项前显示讨论入口而非派发按钮',
+  discussionHtml.includes('打开讨论群聊') && discussionHtml.includes('确认方案并立项') &&
+  !discussionHtml.includes('data-action="dispatch"'));
 
 // The writer holder is not observable from the panel: the app-server protocol
 // carries no holder identity. The UI must say so and offer a release path
@@ -509,6 +529,442 @@ await (async () => {
   check('并行入口只出现在执行卡', (cards.match(/data-action="parallel-configure"/g) || []).length === 1);
   check('板块显示待合入和合入入口', /待合入/.test(probe.tasks(project)) && /data-action="parallel-integrate"/.test(probe.tasks(project)));
   runtime.parallel_tasks = priorWorkers;
+}
+
+{
+  const project = probe.state().projects[0];
+  probe.ui.project = project.id;
+  probe.ui.chat = true;
+  probe.actions['private-desk']();
+  const html = () => probe.node('#app').innerHTML;
+  for (const page of ['private','members']) {
+    if (page === 'members') probe.actions.nav({dataset:{page}});
+    check(page+' 独立于项目选择', html().includes('项目列表') && !html().includes('project-link active'));
+    check(page+' 隐藏项目操作和聊天', !/class="project-name"|data-action="(?:pause|open-project-chat|close-project)"|id="chat-scroll"/.test(html()));
+    check(page+' 导航唯一选中', (html().match(/aria-current="page"/g) || []).length === 1);
+  }
+  probe.actions.project({dataset:{project:project.id}});
+  check('回到项目后恢复项目选择和标题', html().includes('project-link active') && html().includes('class="project-name"'));
+  const draft={request:'one',worker:'codex',task:'synthetic',privacyBlocked:true,operation:'new'};
+  probe.state().private_desks=[{binding:'d',session:'s',name:'测试',pending:[draft],orders:[]}];
+  probe.actions['private-desk']();
+  check('触发隐私保护后只允许退回或修改、拒绝',html().includes('退回 DSH 拆解')&&!html().includes('data-action="private-approve"'));
+  draft.returnState='queued';
+  probe.render();
+  check('退回中可撤回但无法重复退回',html().includes('撤回并恢复原单')&&!html().includes('data-action="private-return"'));
+  delete draft.returnState;
+  delete draft.privacyBlocked;
+  draft.resubmitted=true;
+  probe.render();
+  check('主管重新提交后等待用户确认',html().includes('DSH 已拆解')&&html().includes('data-action="private-approve"'));
+}
+
+// Step 1 Cockpit assertions: member live strip, 2-member collapsed slot,
+// 5-column Kanban board, task-detail click, timeline & filters, docked chat,
+// and unified per-app color classes.
+{
+  const rt = probe.state().runtime;
+  const origProjects = probe.state().projects;
+  const origEvents = probe.state().events;
+  const twoMember = {
+    id: 'proj_cockpit_two',
+    title: '双人驾驶舱测试',
+    goal: '验证双人组与五列看板。',
+    workspace: 'C:/qa/cockpit',
+    demo: false, paused: false, closed: false,
+    assignments: {planner: 'codex', executor: 'deepseek', reporter: 'codex'},
+    mention_counts: {issue_c1: 1}, mention_total: 1,
+    reports: [], stages: [], chat: [{id: 'c_msg1', actor: 'codex', body: '群聊交接', created: '2026-11-09T11:00:00+00:00'}],
+    tasks: [
+      {id: 'tk_todo', title: '待派发板块', owner: 'deepseek', status: 'todo', acceptance: 'a', evidence: '', review: '', dispatched: false},
+      {id: 'tk_run', title: '执行中板块', owner: 'deepseek', status: 'running', acceptance: 'b', evidence: '', review: '', dispatched: true},
+      {id: 'tk_rev', title: '待核验板块', owner: 'deepseek', status: 'review', acceptance: 'c', evidence: 'ok', review: '', dispatched: true},
+      {id: 'tk_rework', title: '返修板块', owner: 'deepseek', status: 'queued', acceptance: 'd', evidence: 'v1', review: '补测试', dispatched: true},
+      {id: 'tk_done', title: '已完成板块', owner: 'deepseek', status: 'done', acceptance: 'e', evidence: 'ok', review: '通过', dispatched: true},
+    ],
+    issues: [
+      {id: 'issue_c1', title: '测试议题', creator: 'codex', members: ['codex', 'deepseek'], task_ids: ['tk_run'], status: 'open', created: '2026-11-09T10:30:00+00:00', options: [], messages: [
+        {id: 'im_c1', actor: 'codex', body: '@user 请确认', created: '2026-11-09T10:35:00+00:00', mentions_user: true},
+      ]},
+    ],
+  };
+  const threeMember = {
+    ...twoMember, id: 'proj_cockpit_three', title: '三人驾驶舱测试',
+    assignments: {planner: 'codex', executor: 'deepseek', reporter: 'antigravity'},
+  };
+  probe.state().projects = [...origProjects, twoMember, threeMember];
+  probe.state().events = [
+    ...origEvents,
+    {seq: 901, project: twoMember.id, kind: 'report', actor: 'deepseek', created: '2026-11-09T10:40:00+00:00', detail: {text: '提交核验：待核验板块', task_id: 'tk_rev'}},
+    {seq: 902, project: twoMember.id, kind: 'review', actor: 'codex', created: '2026-11-09T10:45:00+00:00', detail: {text: '交回返修：返修板块', task_id: 'tk_rework'}},
+  ];
+  rt.hosts = [
+    {agent: 'codex', online: true, app: 'codex', sessions: [{id: 's_codex', title: 'Codex 会话', status: 'idle'}]},
+    {agent: 'deepseek', online: true, app: 'dsh', sessions: [{id: 's_dsh', title: 'DSH 会话', status: 'running'}]},
+    {agent: 'antigravity', online: true, app: 'antigravity', sessions: [{id: 's_ag', title: 'AG 会话', status: 'idle'}]},
+  ];
+  rt.bindings = [
+    {project: twoMember.id, agent: 'codex', session: 's_codex', generation: 1},
+    {project: twoMember.id, agent: 'deepseek', session: 's_dsh', generation: 1},
+  ];
+  rt.activity = [{agent: 'deepseek', session: 's_dsh', seq: 9, type: 'tool/call', data: {name: 'pytest tests'}, created: '2026-11-09T10:55:00+00:00'}];
+  rt.jobs = [];
+  probe.ui.project = twoMember.id;
+  probe.ui.page = 'overview';
+
+  const stripTwo = probe.cards(twoMember);
+  check('实况条展示成员胶囊与最近动作', stripTwo.includes('member-capsule') && stripTwo.includes('pytest tests') && stripTwo.includes('执行中板块'));
+  check('实况条识别等你回复状态', stripTwo.includes('等你回复'));
+  check('双人组去重为 2 个胶囊并折叠第 3 个角色', stripTwo.includes('data-participant-count="2"') && stripTwo.includes('data-unassigned-slot="1"') && stripTwo.includes('未参与：Antigravity'));
+  const stripThree = probe.cards(threeMember);
+  check('三人组展示 3 个胶囊且不显示未参与槽', stripThree.includes('data-participant-count="3"') && !stripThree.includes('data-unassigned-slot="1"') && stripThree.includes('app-antigravity'));
+
+  const boardHtml = probe.tasks(twoMember);
+  check('看板渲染全部 5 列', ['data-col="todo"', 'data-col="active"', 'data-col="review"', 'data-col="rework"', 'data-col="done"'].every(c => boardHtml.includes(c)));
+  check('返修板块归入返修列', /data-col="rework"[\s\S]*?返修板块[\s\S]*?data-col="done"/.test(boardHtml));
+  check('看板卡片包含统一配色与关联议题', boardHtml.includes('board-card app-dsh') && boardHtml.includes('议题 1'));
+
+  const progHtml = probe.progress(twoMember);
+  check('进度条按板块统计完成度', progHtml.includes('1 / 5') && progHtml.includes('1 待核验') && progHtml.includes('1 返修/受阻'));
+
+  probe.actions['task-detail']({dataset: {task: 'tk_rev'}});
+  check('点击看板卡片打开板块详情', probe.node('#modal').open === true && probe.node('#modal').innerHTML.includes('待核验板块'));
+  probe.actions['close-modal']();
+
+  const tlHtml = probe.timeline(twoMember);
+  check('项目时间线渲染事件与成员筛选', tlHtml.includes('项目时间线') && tlHtml.includes('提交核验：待核验板块') && tlHtml.includes('交回返修：返修板块') && tlHtml.includes('data-action="timeline-filter"'));
+  probe.actions['timeline-filter']({dataset: {actor: 'codex'}});
+  const tlFiltered = probe.timeline(twoMember);
+  check('时间线按成员筛选生效', tlFiltered.includes('交回返修：返修板块') && !tlFiltered.includes('提交核验：待核验板块'));
+  probe.actions['timeline-filter']({dataset: {actor: 'all'}});
+
+  probe.ui.chat = true;
+  probe.ui.chatMode = 'project';
+  probe.ui.chatDock = 'docked';
+  check('群聊默认支持停靠模式且带配色', probe.chat(twoMember).includes('is-docked') && probe.chat(twoMember).includes('app-codex'));
+  probe.actions['toggle-chat-dock']();
+  check('群聊可切换为浮动模式', probe.ui.chatDock === 'floating' && probe.chat(twoMember).includes('is-floating'));
+  probe.actions['toggle-chat-dock']();
+
+  // Step 2 assertions: substep progress bar, live progress row, stall detection,
+  // threshold & nudge modals, and taskDetail progress display.
+  const nowIso = new Date().toISOString();
+  const oldIso = new Date(Date.now() - 40 * 60000).toISOString();
+  const stepProject = {
+    ...twoMember,
+    id: 'proj_step2_probe',
+    stall_minutes: 15,
+    tasks: [
+      {
+        id: 't_prog', title: '子步骤进行中', owner: 'deepseek', status: 'running',
+        acceptance: 'ok', evidence: '', review: '', dispatched: true,
+        steps: [{label: '接口开发', done: true}, {label: '补充单测', done: true}, {label: '联调验证', done: false}],
+        progress: {
+          phase: 'step', step: '联调验证', note: '正在验证边界用例', updated: nowIso, actor: 'deepseek',
+          history: [
+            {phase: 'started', step: '接口开发', note: '开工', updated: oldIso, actor: 'deepseek'},
+            {phase: 'step', step: '联调验证', note: '正在验证边界用例', updated: nowIso, actor: 'deepseek'},
+          ],
+        },
+      },
+      {
+        id: 't_stalled', title: '静默可能卡住', owner: 'codex', status: 'running',
+        acceptance: 'ok', evidence: '', review: '', dispatched: true,
+        progress: {phase: 'started', step: '排查测试', note: '开始分析日志', updated: oldIso, actor: 'codex', history: []},
+      },
+      {
+        id: 't_blocked_prog', title: '成员报受阻板块', owner: 'deepseek', status: 'running',
+        acceptance: 'ok', evidence: '', review: '', dispatched: true,
+        progress: {phase: 'blocked', step: '拉取依赖', note: '缺少本地证书', updated: nowIso, actor: 'deepseek', history: []},
+      },
+      {
+        id: 't_notime', title: '无时间戳不误报', owner: 'antigravity', status: 'running',
+        acceptance: 'ok', evidence: '', review: '', dispatched: true,
+      },
+    ],
+  };
+  probe.state().projects = [...origProjects, twoMember, threeMember, stepProject];
+  rt.activity = [];
+  rt.jobs = [];
+  probe.ui.project = stepProject.id;
+
+  const stepBoard = probe.tasks(stepProject);
+  check('看板卡片渲染子步骤进度与最新进展', stepBoard.includes('2/3 步') && stepBoard.includes('正在验证边界用例'));
+  check('成员报受阻在卡片标出受阻标签', stepBoard.includes('成员报受阻') && stepBoard.includes('缺少本地证书'));
+  check('超时无活动卡片显示可能卡住与操作入口', stepBoard.includes('is-stalled') && stepBoard.includes('可能卡住') && stepBoard.includes('data-action="stall-log"') && stepBoard.includes('data-action="stall-nudge"'));
+  check('近期有进展和无时间戳的卡片不误报卡住', (stepBoard.match(/is-stalled/g) || []).length === 1);
+
+  stepProject.stall_minutes = 0;
+  check('停滞阈值设为 0 时关闭提示', !probe.tasks(stepProject).includes('is-stalled') && probe.tasks(stepProject).includes('停滞提示 关'));
+  stepProject.stall_minutes = 15;
+  stepProject.paused = true;
+  check('任务暂停时不提示卡住', !probe.tasks(stepProject).includes('is-stalled'));
+  stepProject.paused = false;
+
+  probe.actions['task-detail']({dataset: {task: 't_prog'}});
+  const detHtml = probe.node('#modal').innerHTML;
+  check('板块详情展示子步骤清单与进展历史', detHtml.includes('子步骤进度（2/3）') && detHtml.includes('正在验证边界用例') && detHtml.includes('进展记录（2）'));
+  probe.actions['close-modal']();
+
+  probe.actions['stall-nudge']({dataset: {task: 't_stalled', quiet: '40'}});
+  const nudgeHtml = probe.node('#modal').innerHTML;
+  check('提醒一下弹窗带定向提示文案', nudgeHtml.includes('向执行者发送进度提醒') && nudgeHtml.includes('静默可能卡住') && nudgeHtml.includes('relay_progress'));
+  probe.actions['close-modal']();
+
+  probe.actions['stall-threshold']();
+  check('停滞阈值设置弹窗可打开', probe.node('#modal').innerHTML.includes('停滞提示阈值') && probe.node('#modal').innerHTML.includes('name="minutes"'));
+  probe.actions['close-modal']();
+
+  // Step 3 assertions: sync status text, incremental region patching, /api/events
+  // client handling, and bidirectional chat <-> board cross-linking.
+  probe.ui.offline = false;
+  probe.ui.lastSyncedAt = Date.now() - 5000;
+  check('同步状态角标显示秒级时间', /已同步 · [456] 秒前/.test(probe.syncStatusText()));
+  probe.ui.offline = true;
+  check('离线时同步状态显示连接中断', probe.syncStatusText().includes('连接中断'));
+  probe.ui.offline = false;
+
+  // Mount overview so region slots exist in DOM shim, then verify patchRegions
+  // updates only the requested regions without rewriting #app.
+  stepProject.chat = [
+    {id: 'link_m1', actor: 'deepseek', body: '刚更新了 子步骤进行中 的单测，请确认。', created: nowIso},
+  ];
+  probe.ui.project = stepProject.id;
+  probe.ui.page = 'overview';
+  probe.ui.chat = true;
+  probe.ui.chatMode = 'project';
+  probe.render();
+  const appBefore = probe.node('#app').innerHTML;
+  const patchedOk = probe.patchRegions(['board', 'progress']);
+  check('局部刷新仅更新受影响区块而不重建整页', patchedOk === true && probe.node('#app').innerHTML === appBefore && probe.node('[data-region="board"]').innerHTML.includes('子步骤进行中'));
+
+  // Chat <-> Board cross-linking: message mentioning task shows clickable ref chip,
+  // and board card shows clickable message count jumping to that thread.
+  const linkedChatHtml = probe.chat(stepProject);
+  check('群聊消息里提到的板块渲染为可点击标签', linkedChatHtml.includes('task-ref-chip') && linkedChatHtml.includes('data-task="t_prog"') && linkedChatHtml.includes('子步骤进行中'));
+  const linkedBoardHtml = probe.tasks(stepProject);
+  check('看板卡片显示相关消息数与跳转入口', linkedBoardHtml.includes('card-msg-link') && linkedBoardHtml.includes('消息 1') && linkedBoardHtml.includes('data-message-id="link_m1"'));
+
+  // /api/events incremental client paths: idle, patched, and activity-only.
+  globalThis.__eventsResponse = {changed: false, seq: 99, runtime_hash: 'rt1', activity_hash: 'ac1', events: [], scopes: []};
+  const idleRes = await probe.syncEventsOnce(0);
+  check('增量接口空闲响应不触发重绘并推进游标', idleRes.changed === false && idleRes.mode === 'idle' && probe.ui.lastSeq >= 99);
+
+  globalThis.__eventsResponse = {changed: true, seq: 100, runtime_hash: 'rt1', activity_hash: 'ac2', events: [], scopes: ['activity', 'exec'], activity: [{agent: 'deepseek', session: 's_dsh', seq: 15, type: 'tool/call', data: {name: 'node check'}}]};
+  probe.ui.execOpen = false;
+  const actRes = await probe.syncEventsOnce(0);
+  check('仅原生活动变化走轻量更新路径', actRes.changed === true && actRes.mode === 'activity-only');
+
+  globalThis.__eventsResponse = {changed: true, seq: 101, runtime_hash: 'rt2', activity_hash: 'ac2', events: [{seq: 101, kind: 'progress'}], scopes: ['board', 'progress'], state: probe.state()};
+  const patchRes = await probe.syncEventsOnce(0);
+  check('板块事件走局部区块刷新而非整页重绘', patchRes.changed === true && patchRes.mode === 'patched');
+  delete globalThis.__eventsResponse;
+
+  // Step 4 assertions: pinned agenda card, roundtable turn bar, stance pills,
+  // reply-to quote bubbles, convergence summary in decisions rail, and modals.
+  stepProject.chat_agenda = {goal: '确定接口缓存失效策略', ask: ['codex', 'deepseek'], done_when: '收敛为 A/B 选项由我拍板'};
+  stepProject.chat_order = {mode: 'roundtable', moderator: 'planner', max_rounds: 3, round: 1, current_speaker: 'deepseek', queue: ['antigravity'], spoken: ['codex'], awaiting_moderator: false};
+  stepProject.chat = [
+    {id: 'rt_m1', actor: 'codex', body: '【同意】先评估事件主动失效。', stance: 'agree', created: nowIso},
+    {id: 'rt_m2', actor: 'deepseek', body: '【反对】重连场景需要兜底 TTL。', stance: 'disagree', reply_to: 'rt_m1', created: nowIso},
+  ];
+  stepProject.issues = [
+    {
+      id: 'conv_issue', title: '缓存失效方案收敛', creator: 'codex', members: ['codex', 'deepseek'],
+      task_ids: [], status: 'open', created: nowIso,
+      convergence: {summary: 'Codex 倾向主动失效，DSH 建议加 60s TTL 兜底。', actor: 'codex', round: 1, created: nowIso},
+      options: [
+        {id: 'o1', title: '纯主动失效', detail: '改动小'},
+        {id: 'o2', title: '主动失效 + 60s TTL', detail: '更稳妥'},
+      ],
+      messages: [],
+    },
+  ];
+  probe.ui.chat = true;
+  probe.ui.chatMode = 'project';
+  const rtChatHtml = probe.chat(stepProject);
+  check('置顶议程卡渲染目标与结束条件', rtChatHtml.includes('置顶议程') && rtChatHtml.includes('确定接口缓存失效策略') && rtChatHtml.includes('收敛为 A/B 选项由我拍板'));
+  check('圆桌秩序条显示轮次、当前发言人与队列', rtChatHtml.includes('圆桌轮流') && rtChatHtml.includes('第 1/3 轮') && rtChatHtml.includes('随后'));
+  check('群聊消息渲染立场标签与引用气泡', rtChatHtml.includes('stance-agree') && rtChatHtml.includes('stance-disagree') && rtChatHtml.includes('reply-quote') && rtChatHtml.includes('data-message="rt_m1"'));
+
+  stepProject.chat_order.awaiting_moderator = true;
+  check('圆桌本轮结束显示等待主持人收敛提示', probe.chat(stepProject).includes('等待主持人收敛小结'));
+
+  const decHtml = probe.decisions(stepProject);
+  check('右栏需要我决定展示主持人收敛小结', decHtml.includes('讨论收敛 · 请你决定') && decHtml.includes('DSH 建议加 60s TTL 兜底'));
+
+  probe.actions['reply-to-message']({dataset: {message: 'rt_m1'}});
+  check('点击回复在输入框上方显示引用条', probe.ui.replyTo.project === 'rt_m1' && probe.chat(stepProject).includes('composer-reply-bar'));
+  probe.actions['cancel-reply']();
+
+  probe.actions['thread-agenda']();
+  check('置顶议程设置弹窗可打开', probe.node('#modal').innerHTML.includes('要解决的问题') && probe.node('#modal').innerHTML.includes('name="done_when"'));
+  probe.actions['close-modal']();
+
+  probe.actions['thread-order']();
+  check('讨论秩序设置弹窗可打开', probe.node('#modal').innerHTML.includes('圆桌轮流') && probe.node('#modal').innerHTML.includes('name="max_rounds"'));
+  probe.actions['close-modal']();
+
+  probe.actions['thread-converge']();
+  check('收敛小结弹窗可打开', probe.node('#modal').innerHTML.includes('收敛小结与方案') && probe.node('#modal').innerHTML.includes('name="summary"') && probe.node('#modal').innerHTML.includes('data-action="request-converge-draft"'));
+  probe.actions['close-modal']();
+
+  // Step 4.5 assertions: standby/muted members, member-drafted convergence review/run,
+  // and auto-merge & archive for resolved temporary issues.
+  stepProject.standby_members = ['antigravity'];
+  stepProject.assignments = {planner: 'codex', executor: 'deepseek', reporter: 'antigravity'};
+  const sbStrip = probe.cards(stepProject);
+  check('休眠成员胶囊标注休眠省 Token 并提供恢复按钮', sbStrip.includes('is-standby') && sbStrip.includes('休眠中 · 省Token') && sbStrip.includes('data-action="toggle-standby"') && sbStrip.includes('data-standby="0"'));
+  const sbChat = probe.chat(stepProject);
+  check('群聊顶部成员标签支持一键切换休眠状态', sbChat.includes('chip-toggle') && sbChat.includes('is-standby') && sbChat.includes('休眠'));
+
+  stepProject.chat_converge_draft = null;
+  check('群聊秩序条直接提供请成员小结按钮', probe.chat(stepProject).includes('data-action="thread-converge-ask"') && probe.chat(stepProject).includes('请成员小结'));
+  probe.actions['thread-converge-ask']();
+  const askModal = probe.node('#modal').innerHTML;
+  check('请成员起草收敛小结弹窗列出成员单选卡与休眠标注',
+    askModal.includes('请成员起草收敛小结') &&
+    askModal.includes('draft-member-option') &&
+    askModal.includes('休眠中 · 将单次唤醒') &&
+    askModal.includes('name="note"'));
+  probe.actions['close-modal']();
+
+  stepProject.demo = true;
+  probe.actions['thread-converge']();
+  check('演示项目打开收敛小结也显示成员代写区域', probe.node('#modal').innerHTML.includes('data-action="request-converge-draft"') && probe.node('#modal').innerHTML.includes('演示模式'));
+  probe.actions['close-modal']();
+  stepProject.demo = false;
+
+  stepProject.chat_converge_draft = {
+    request_id: 'convreq-ui', actor: 'deepseek', status: 'requested', requested: nowIso,
+    title: '', summary: '', options: [],
+  };
+  check('收敛草稿起草中显示等待提示条', probe.chat(stepProject).includes('draft-banner pending') && probe.chat(stepProject).includes('正在等待'));
+
+  stepProject.chat_converge_draft = {
+    request_id: 'convreq-ui', actor: 'deepseek', status: 'failed', error: '缺少上下文', requested: nowIso,
+    title: '', summary: '', options: [],
+  };
+  check('收敛草稿失败显示错误与重试入口', probe.chat(stepProject).includes('draft-banner failed') && probe.chat(stepProject).includes('缺少上下文'));
+
+  stepProject.chat_converge_draft = {
+    request_id: 'convreq-ui', actor: 'deepseek', status: 'ready', requested: nowIso, submitted: nowIso,
+    title: '缓存失效策略', summary: 'DSH 起草：建议事件主动失效叠加短 TTL。',
+    options: [
+      {id: 'do1', title: '事件失效 + 60s TTL', detail: '稳妥'},
+      {id: 'do2', title: '仅事件失效', detail: '简单'},
+    ],
+  };
+  const readyChat = probe.chat(stepProject);
+  check('收敛草稿就绪显示审改并运行提示条', readyChat.includes('draft-banner ready') && readyChat.includes('审改并运行') && readyChat.includes('审改草稿'));
+
+  probe.actions['thread-converge']();
+  const draftModal = probe.node('#modal').innerHTML;
+  check('审改收敛草稿弹窗自动预填内容并支持直接采纳运行',
+    draftModal.includes('审改收敛草稿') &&
+    draftModal.includes('DSH 起草：建议事件主动失效叠加短 TTL') &&
+    draftModal.includes('直接采用方案 A 并继续运行'));
+  probe.actions['close-modal']();
+
+  const decWithArchive = probe.decisions(stepProject);
+  check('右栏决策卡默认勾选并入主群并收起议题', decWithArchive.includes('data-resolve-archive="conv_issue"') && decWithArchive.includes('确认后并入主群并收起此议题'));
+
+  stepProject.issues.push({
+    id: 'bug_open', title: '临时修 BUG 议题', creator: 'user', members: ['codex', 'deepseek'],
+    task_ids: [], status: 'open', created: nowIso, options: [], messages: [],
+  }, {
+    id: 'bug_resolved', title: '已修完历史 BUG', creator: 'user', members: ['codex', 'deepseek'],
+    task_ids: [], status: 'resolved', created: nowIso, options: [], messages: [],
+  });
+  probe.actions['resolve-discussion']({dataset: {issue: 'bug_open'}});
+  const resDiscModal = probe.node('#modal').innerHTML;
+  check('标记已解决弹窗默认勾选并入主群并收起', resDiscModal.includes('name="archive_after" checked') && resDiscModal.includes('将结论并入项目主群聊，并自动收起此议题'));
+  probe.actions['close-modal']();
+
+  const issuesHtml = probe.issuesPage(stepProject);
+  check('历史已解决议题默认折叠并提供一键并入收起按钮',
+    issuesHtml.includes('resolved-issues-fold') &&
+    issuesHtml.includes('已解决议题（1）') &&
+    issuesHtml.includes('data-action="issue-merge-archive"') &&
+    issuesHtml.includes('并入主群并收起'));
+
+  // Step 5 assertions: Private Orders swimlane, demand grouping, visual privacy
+  // inspection with highlighted hits, single primary CTA + popover menu,
+  // collapsed default model settings, and inline round timeline.
+  const origDesks = probe.state().private_desks;
+  const secNow = Math.floor(Date.now() / 1000);
+  probe.state().private_desks = [{
+    binding: 'desk_s5',
+    session: 's_dsh',
+    name: '核心后端主管对话',
+    workspace: 'C:/secret/repo',
+    codexDefault: {model: 'gpt-5.4', reasoningEffort: 'medium'},
+    agDefault: '',
+    agDefaultLabel: '',
+    pending: [
+      {
+        id: 'ord_grp_1', request: 'req_ok', version: 1, worker: 'codex', operation: 'new',
+        task: '将时间戳转为 ISO 8601 字符串，无效输入返回 null。',
+        group: '登录态重构', step: '2/3',
+        privacyCheck: {ok: true, chars: 26, max_chars: 320, lines: 1, max_lines: 4, issues: [], highlights: []},
+      },
+      {
+        id: 'ord_blk', request: 'req_blk', version: 1, worker: 'codex', operation: 'new',
+        task: '项目背景：为了迁移旧系统，改写接口。',
+        group: '', step: '',
+        privacyBlocked: true,
+        privacyCheck: {
+          ok: false, chars: 18, max_chars: 320, lines: 1, max_lines: 4,
+          issues: [{code: 'context_leak', label: '包含项目背景、用途或历史上下文表述', matches: ['项目背景', '为了']}],
+          highlights: ['项目背景', '为了'],
+        },
+      },
+      {
+        id: 'ord_ag_nomodel', request: 'req_ag', version: 1, worker: 'antigravity', operation: 'new',
+        task: '检查 SVG 对比度并列出问题行。', model: '', agSession: '',
+        group: '登录态重构', step: '3/3',
+        privacyCheck: {ok: true, chars: 16, max_chars: 320, lines: 1, max_lines: 4, issues: [], highlights: []},
+      },
+    ],
+    orders: [
+      {
+        id: 'ord_ans', version: 2, worker: 'antigravity', status: 'answered',
+        title: '补齐 JWT 过期校验边界单测', model: 'desktop-model:neon', modelLabel: 'Gemini Neon',
+        group: '登录态重构', step: '1/3', hasArtifacts: true,
+        rounds: [
+          {version: 1, turn: 1, worker: 'codex', status: 'handed_off', handoff: true, task: '写出 JWT 校验函数', resultPreview: '已给出首版代码', hasMoreResult: false, sentAt: secNow - 600, answeredAt: secNow - 480, artifactsCount: 0},
+          {version: 2, turn: 1, worker: 'antigravity', status: 'answered', handoff: false, task: '补齐 JWT 过期校验边界单测', resultPreview: '已补充 5 条边界测试，全部通过', hasMoreResult: true, sentAt: secNow - 300, answeredAt: secNow - 60, artifactsCount: 1},
+        ],
+      },
+    ],
+  }];
+  probe.ui.privateFilter = 'all';
+  probe.ui.privateExpanded = {};
+  probe.ui.privateSettingsOpen = {};
+  probe.actions['private-desk']();
+  const pdHtml = () => probe.node('#app').innerHTML;
+  check('私密工单顶部显示全局状态汇总与筛选条', pdHtml().includes('pd-summary-bar') && pdHtml().includes('待你确认 <b>3</b>') && pdHtml().includes('已回复 <b>1</b>'));
+  check('私密工单按需求分组折叠并显示组进度', pdHtml().includes('需求组：登录态重构') && pdHtml().includes('1/3 已回复/完成') && pdHtml().includes('未分组工单'));
+  check('私密工单渲染隐私检查通过与拦截标红明细', pdHtml().includes('隐私检查通过 · 26/320 字 · 1/4 行') && pdHtml().includes('隐私拦截 · 命中 1 条') && pdHtml().includes('<mark class="privacy-hit">项目背景</mark>'));
+  check('私密工单缺失 AG 模型时主按钮直达选模型并收拢其余操作至弹出菜单', pdHtml().includes('先选 AG 模型') && pdHtml().includes('pd-popover-menu') && pdHtml().includes('popover="auto"'));
+  check('私密工单默认模型设置初始折叠且可一键展开', !pdHtml().includes('pd-settings-drawer') && pdHtml().includes('默认模型设置'));
+  probe.actions['private-toggle-settings']({dataset: {binding: 'desk_s5'}});
+  check('展开默认模型设置显示 Codex 与 Antigravity 默认项', pdHtml().includes('pd-settings-drawer') && pdHtml().includes('Codex · 独立原生对话默认') && pdHtml().includes('Antigravity · 已有会话默认'));
+
+  probe.actions['private-toggle-timeline']({dataset: {ticket: 'ord_ans'}});
+  check('点击展开查看回复在页内直接展示多轮交接时间线', pdHtml().includes('pd-timeline-list') && pdHtml().includes('第 1 轮') && pdHtml().includes('已交接') && pdHtml().includes('第 2 轮') && pdHtml().includes('查看完整回执与下载产物（1）'));
+
+  probe.actions['private-filter']({dataset: {status: 'answered'}});
+  check('点击状态筛选胶囊只显示对应状态工单', pdHtml().includes('补齐 JWT 过期校验边界单测') && !pdHtml().includes('将时间戳转为 ISO 8601 字符串'));
+  probe.actions['private-filter']({dataset: {status: 'all'}});
+
+  probe.actions['private-set-meta']({dataset: {binding: 'desk_s5', ticket: 'ord_ans', group: '登录态重构', step: '1/3'}});
+  check('归入需求组弹窗带已有分组联想与防泄露提示', probe.node('#modal').innerHTML.includes('归入需求组') && probe.node('#modal').innerHTML.includes('pd-group-list') && probe.node('#modal').innerHTML.includes('绝不会发给 Codex 或 Antigravity'));
+  probe.actions['close-modal']();
+
+  probe.state().private_desks = origDesks;
+  probe.state().projects = origProjects;
+  probe.state().events = origEvents;
 }
 
 console.log(failures.length ? `\n${failures.length} FAILED` : '\nALL UI CHECKS PASSED');

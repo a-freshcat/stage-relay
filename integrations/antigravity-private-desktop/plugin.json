@@ -1,0 +1,7 @@
+{
+  "$schema":"https://antigravity.google/schemas/v1/plugin.json",
+  "name":"sr-private-desktop",
+  "displayName":"Stage Relay Private Desktop",
+  "version":"0.1.0",
+  "description":"Opt-in desktop handoff for a dedicated empty project. Do not install globally."
+}

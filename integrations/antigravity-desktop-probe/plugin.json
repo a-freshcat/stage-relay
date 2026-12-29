@@ -1,0 +1,7 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "srdesk-probe",
+  "displayName": "Stage Relay Desktop Probe",
+  "version": "0.1.0",
+  "description": "Local synthetic test for opening an Antigravity desktop conversation and returning a unique receipt. No real orders."
+}

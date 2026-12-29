@@ -6,6 +6,7 @@ qa/*.pid
 qa/browser-profile-*/
 qa/test-state-*/
 qa/test-cleanup-*/
+qa/qa-run-*/
 qa/release-*-data/
 qa/recycle-e2e-data/
 qa/v*-data/
@@ -44,4 +45,19 @@ release/
 
 # Local backups of real project databases and reviewer evidence: never published.
 archive/
+rollback/
+qa/ag-native/
+qa/bound-live/
+qa/*.err
 qa/context-poll-*.json
+qa/tmp*/
+
+# Never include live Stage Relay stores, private pairing or the installed plugin.
+/data-live/
+/.agents/
+**/desktop-pairing.json
+**/pairing.local.json
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+.env

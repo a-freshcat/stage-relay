@@ -1,0 +1,56 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>Stage Relay 桌面回环验证</title>
+<h2>Stage Relay 桌面回环验证</h2><p>仅发送合成 OK 测试。不会读取正式工单、源码或账号数据。请只在空白测试项目中运行。</p>
+<button id="run" disabled>在桌面版开一条测试会话</button><p id="status" role="status">正在连接桌面宿主…</p>
+<script>
+'use strict';
+const run=document.querySelector('#run'), status=document.querySelector('#status');
+const waiting=new Map(); let seq=0;
+function post(data){ window.parent.postMessage({jsonrpc:'2.0',...data}, '*'); }
+function rpc(method,params){
+  return new Promise((resolve,reject)=>{
+    const id=++seq;
+    const timeout=setTimeout(()=>{waiting.delete(id);reject(Error('桌面宿主未在时限内应答'));},10000);
+    waiting.set(id,msg=>{clearTimeout(timeout);msg.error?reject(Error(msg.error.message)):resolve(msg.result);});
+    post({id,method,params});
+  });
+}
+window.addEventListener('message', event=>{
+  const m=event.data;
+  if(event.source!==window.parent || !m || m.jsonrpc!=='2.0' || !waiting.has(m.id)) return;
+  const done=waiting.get(m.id);waiting.delete(m.id);done(m);
+});
+function tool(name, args){
+ return rpc('tools/call',{name,arguments:args}).then(r=>{
+   if(!r || r.isError || !r.structuredContent) throw Error('验证工具未返回有效回执');
+   return r.structuredContent;
+ });
+}
+(async()=>{
+  try{
+    const h=await rpc('ui/initialize',{protocolVersion:'2026-01-26',appInfo:{name:'Stage Relay Desktop Probe',version:'0.1.0'},appCapabilities:{}});
+    if(!h || !h.hostCapabilities || !Object.hasOwn(h.hostCapabilities,'message')) throw Error('当前宿主未声明可创建聊天的能力');
+    post({method:'ui/notifications/initialized'});
+    status.textContent='桌面宿主已连接，未发任何请求。';
+    run.disabled=false;
+  }catch(e){status.textContent=e.message;}
+})();
+run.addEventListener('click',async()=>{
+  run.disabled=true;
+  try{
+    const {receipt}=await tool('sr_probe_begin',{});
+    if(!/^[0-9a-f]{32}$/.test(receipt)) throw Error('内部回执格式无效');
+    const r=await rpc('ui/message',{role:'user',content:[{type:'text',
+      text:'这是无真实数据的桌面 SDK 验证。只调用本插件的 sr_probe_return，传 receipt='+receipt+
+      '，answer=OK。然后回复 OK。不要使用其他工具、不读写文件、不执行命令。'}],
+      _meta:{'com.google.antigravity/message':{target:'new'}}});
+    if(r?.isError) throw Error('桌面宿主未接受新会话请求');
+    status.textContent='宿主已接收开会话请求，等待模型回执。';
+    for(let n=0;n<30;n++){
+      await new Promise(resolve=>setTimeout(resolve,2000));
+      if((await tool('sr_probe_status',{receipt})).done){status.textContent='通过：桌面模型已返回独立回执。';return;}
+    }
+    status.textContent='还未收到最终回执；没有自动重发。';
+  }catch(e){status.textContent=e.message;}
+  finally{run.disabled=false;}
+});
+</script></html>

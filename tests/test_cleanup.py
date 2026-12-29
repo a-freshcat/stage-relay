@@ -14,8 +14,8 @@ class CleanupRules(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent / 'qa'
         root.mkdir(exist_ok=True)
         self.temp = tempfile.TemporaryDirectory(prefix='test-cleanup-', dir=root)
-        assert Path(self.temp.name).resolve().is_relative_to(root.resolve())
         self.addCleanup(self.temp.cleanup)
+        assert Path(self.temp.name).resolve().is_relative_to(root.resolve())
         self.data = Path(self.temp.name)
         self.store = Store(self.data / 'workspace.sqlite3')
         self.workspace = self.data / 'ws'

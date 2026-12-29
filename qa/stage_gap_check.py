@@ -6,19 +6,19 @@ of the current source, without guessing.
 """
 import json
 import sys
-import tempfile
 from pathlib import Path
+
+from qa_temp import scratch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from relay.domain import Invalid, Store  # noqa: E402
 
-temp = tempfile.TemporaryDirectory(prefix="test-state-", dir=ROOT / "qa")
-store = Store(Path(temp.name) / "workspace.sqlite3")
-try:
+with scratch("stage-gap") as directory:
+    store = Store(Path(directory) / "workspace.sqlite3")
     project = store.apply("project_create", {"title": "阶段验证", "goal": "验证",
-                                             "workspace": temp.name})
+                                             "workspace": directory})
     pid = project["id"]
     # codex is both supervisor and reporter, the case that was refused.
     store.apply("assign", {"project_id": pid,
@@ -72,5 +72,3 @@ try:
     check("不同阶段历史并存", len(stages) == 1 and stages[0]["status"] == "submitted", stages)
     check("阶段条目有修订号", stages[0].get("revision") == 1, stages[0])
     print(json.dumps({"results": results}, ensure_ascii=False))
-finally:
-    temp.cleanup()

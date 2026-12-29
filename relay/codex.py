@@ -4,10 +4,12 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import subprocess
 import threading
 import time
 from pathlib import Path
+from urllib.parse import unquote
 
 from .domain import Invalid, uid
 from .native_apps import codex_executable
@@ -15,6 +17,55 @@ from .native_apps import codex_executable
 
 class NativeError(Exception):
     pass
+
+
+_IMAGE_LINK = re.compile(
+    r"\]\((?:<([^<>\r\n]+?\.(?:png|jpe?g|webp|gif))>|([^<>()\r\n]+?\.(?:png|jpe?g|webp|gif)))\)"
+    r"|(?<![\w:/])((?:[a-z]:[\\/]|/)[^\s<>()`]+?\.(?:png|jpe?g|webp|gif))(?=$|[\s<>()`，。])",
+    re.IGNORECASE,
+)
+
+
+def activity_image_paths(event, workspace, session):
+    data = event.get("data", {})
+    if event.get("type") == "tool/result" and data.get("nativeType") == "imageGeneration":
+        values = [(data.get("image") or {}).get("path")]
+    elif event.get("type") == "assistant/message":
+        values = [unquote(angle or markdown or absolute)
+                  for angle, markdown, absolute in _IMAGE_LINK.findall(data.get("text") or "")[:12]]
+    else:
+        values = []
+    paths = {}
+    for index, value in enumerate(values):
+        if value and not Path(value).is_absolute() and workspace and "://" not in value:
+            value = str(Path(workspace) / value)
+        path = generated_image_path(value, workspace, session)
+        if path and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif"} and path not in paths.values():
+            paths[index] = path
+    return paths
+
+
+def generated_image_path(value, workspace, session):
+    """Accept saved images inside this conversation's output or workspace."""
+    if not isinstance(value, str) or not value or not Path(value).is_absolute():
+        return None
+    if not session or Path(session).name != session or session in {".", ".."}:
+        return None
+    try:
+        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
+        session_root = home / "generated_images" / session
+        roots = [session_root]
+        if workspace and Path(workspace).is_absolute():
+            roots.append(Path(workspace).resolve())
+        path = Path(value)
+        if not any(path.is_relative_to(root) for root in roots):
+            return None
+        path = path.resolve(strict=True)
+        if any(path.is_relative_to(root) for root in roots) and path.is_file():
+            return path
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
 
 
 class NativeRPC:
@@ -114,6 +165,35 @@ class NativeRPC:
                     self.process.terminate()
                     try:self.process.wait(timeout=3)
                     except subprocess.TimeoutExpired:self.process.kill()
+
+
+def codex_models(rpc, provider=''):
+    models = []
+    params = {'limit': 100, 'includeHidden': False}
+    while True:
+        result = rpc.request('model/list', params)
+        for model in result.get('data', []):
+            entry = dict(provider=provider, model=model['model'], label=model.get('displayName') or model['model'])
+            efforts = [e['reasoningEffort'] for e in model.get('supportedReasoningEfforts') or []
+                       if isinstance(e, dict) and e.get('reasoningEffort')]
+            if efforts:
+                entry['efforts'] = efforts
+                if model.get('defaultReasoningEffort'):
+                    entry['effortDefault'] = model['defaultReasoningEffort']
+            models.append(entry)
+        cursor = result.get('nextCursor')
+        if not cursor or cursor == params.get('cursor'):
+            return models
+        params = {**params, 'cursor': cursor}
+
+
+def validate_codex_model(models, selected):
+    model = next((m for m in models if m['model'] == selected.get('model')), None)
+    if not model:
+        raise NativeError('所选模型已不在 Codex 原生目录中，请重新选择。')
+    effort = selected.get('reasoningEffort')
+    if effort and effort not in model.get('efforts', []):
+        raise NativeError('该模型不支持的思考深度：' + str(effort))
 
 
 class CodexHost:
@@ -219,6 +299,10 @@ class CodexHost:
                 if method=='item/started':self._event(session,'tool/call',data)
                 else:
                     data.update(status=item.get('status'),isError=item.get('status') in {'failed','declined'},output=str(item.get('aggregatedOutput',''))[:2000])
+                    if kind == 'imageGeneration' and not data['isError']:
+                        path = generated_image_path(item.get('savedPath'), self.sessions[session].get('workspace'), session)
+                        if path:
+                            data['image'] = {'path': str(path), 'name': path.name}
                     self._event(session,'tool/result',data)
 
     def _job(self,job):
@@ -246,36 +330,13 @@ class CodexHost:
         if job['kind'] != 'model-catalog' and session not in self.sessions:
             raise NativeError('Bound Codex native thread unavailable')
         if job['kind']=='model-catalog':
-            result=self.rpc.request('model/list',{'limit':100,'includeHidden':False})
-            # `supportedReasoningEfforts` is what this model advertises, and
-            # `turn/start.effort` must be one of those values. A model without the
-            # list gets no depth selector instead of a value the server refuses.
-            models=[]
-            for m in result.get('data',[]):
-                entry={'provider':self.sessions[session]['provider'],'model':m['model'],
-                       'label':m.get('displayName') or m['model']}
-                efforts=[e.get('reasoningEffort') for e in (m.get('supportedReasoningEfforts') or [])
-                         if isinstance(e,dict) and e.get('reasoningEffort')]
-                if efforts:
-                    entry['efforts']=efforts
-                    if m.get('defaultReasoningEffort'):
-                        entry['effortDefault']=m['defaultReasoningEffort']
-                models.append(entry)
+            models = codex_models(self.rpc, self.sessions.get(session, {}).get('provider') or '')
             self.server.runtime.receipt(self.agent,{'id':job['id'],'status':'delivered','result':{'models':models}})
         elif job['kind']=='model-select':
             selected=job['selection']
             if selected['provider']!=self.sessions[session]['provider']:raise NativeError('Changing the native model provider requires reconnecting the original harness configuration')
-            available=self.rpc.request('model/list',{'limit':100,'includeHidden':False})
-            offered={m['model']:m for m in available.get('data',[])}
-            if selected['model'] not in offered:raise NativeError('Model is not available in the native Codex catalog')
-            effort=selected.get('reasoningEffort')
-            if effort:
-                # Only an advertised value is accepted; the server types this as a
-                # free string, so the panel is what keeps it honest.
-                allowed={e.get('reasoningEffort') for e in (offered[selected['model']].get('supportedReasoningEfforts') or [])
-                         if isinstance(e,dict)}
-                if effort not in allowed:
-                    raise NativeError('该模型不支持的思考深度：'+str(effort))
+            validate_codex_model(codex_models(self.rpc), selected)
+            effort = selected.get('reasoningEffort')
             # This thread is already owned by this app-server. Reattaching it
             # just to change a model can contend with its active writer.
             if session in self.active:raise NativeError('请等当前原生执行结束后再切换模型。')

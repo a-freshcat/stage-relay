@@ -147,7 +147,7 @@ class AntigravityServer:
         payload = {
             "source": "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT",
             "workspaceUris": [workspace_uri(workspace)],
-            "cascadeConfig": self.config(plan_model),
+            "requestedModel": plan_model,
         }
         data = self.call("StartCascade", payload)
         cascade = data.get("cascadeId")
@@ -159,8 +159,11 @@ class AntigravityServer:
         return self.call("SendUserCascadeMessage", {
             "cascadeId": cascade,
             "cascadeConfig": self.config(plan_model),
-            "text": text,
+            "items": [{"text": text}],
         })
+
+    def cancel(self, cascade):
+        return self.call("CancelCascadeInvocation", {"cascadeId": cascade})
 
     def steps(self, cascade):
         return self.call("GetCascadeTrajectorySteps", {"cascadeId": cascade}).get("steps") or []
@@ -364,8 +367,9 @@ def _run_powershell(script):
     import subprocess
     try:
         completed = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", script],
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
             capture_output=True, text=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             encoding="utf-8", errors="replace")
     except (OSError, subprocess.SubprocessError) as exc:
         _note_discovery_failure(f"PowerShell 调用失败：{exc}")
@@ -394,8 +398,9 @@ def antigravity_ports(app_data_dir="antigravity"):
               "Select-Object ProcessId,CommandLine | ConvertTo-Json -Depth 2")
     try:
         completed = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", script],
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
             capture_output=True, text=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             # Decode as UTF-8 explicitly. Without it Python uses the console code
             # page (GBK here), and any non-ASCII character in a command line makes
             # the reader thread raise UnicodeDecodeError — which returns empty

@@ -8,15 +8,14 @@ Checks the three things the panel now relies on, all from the server itself:
 Only a thread created here is used; no real project thread is touched.
 """
 import json
-import os
 import subprocess
 import threading
 import time
 
+from qa_temp import scratch, stop_process
+
 CODEX = (r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1103.4239.0_x64__2p2nqsd0c76g0"
          r"\app\resources\codex.exe")
-WORKSPACE = os.path.abspath(r"qa\codex-effort-verify")
-os.makedirs(WORKSPACE, exist_ok=True)
 results = []
 
 
@@ -65,44 +64,45 @@ class Server:
         raise TimeoutError(method)
 
     def close(self):
-        self.proc.terminate()
+        stop_process(self.proc)
 
 
-server = Server()
-try:
-    listing = server.request("model/list", {"limit": 100, "includeHidden": False})
-    models = listing.get("result", {}).get("data", [])
-    with_efforts = [m for m in models if m.get("supportedReasoningEfforts")]
-    check("Codex 目录带 supportedReasoningEfforts", bool(with_efforts),
-          [m.get("model") for m in models[:4]])
-    if not with_efforts:
-        raise SystemExit(1)
-    sample = with_efforts[0]
-    efforts = [e["reasoningEffort"] for e in sample["supportedReasoningEfforts"]]
-    print("   model:", sample["model"], "efforts:", efforts,
-          "default:", sample.get("defaultReasoningEffort"))
+with scratch("codex-effort") as WORKSPACE:
+    server = Server()
+    try:
+        listing = server.request("model/list", {"limit": 100, "includeHidden": False})
+        models = listing.get("result", {}).get("data", [])
+        with_efforts = [m for m in models if m.get("supportedReasoningEfforts")]
+        check("Codex 目录带 supportedReasoningEfforts", bool(with_efforts),
+              [m.get("model") for m in models[:4]])
+        if not with_efforts:
+            raise SystemExit(1)
+        sample = with_efforts[0]
+        efforts = [e["reasoningEffort"] for e in sample["supportedReasoningEfforts"]]
+        print("   model:", sample["model"], "efforts:", efforts,
+              "default:", sample.get("defaultReasoningEffort"))
 
-    started = server.request("thread/start", {"cwd": WORKSPACE, "sandbox": "workspace-write",
-                                              "approvalPolicy": "on-request",
-                                              "serviceName": "stage-relay-verify",
-                                              "ephemeral": False})
-    thread_id = started.get("result", {}).get("thread", {}).get("id")
-    check("创建隔离 thread", bool(thread_id), started)
+        started = server.request("thread/start", {"cwd": WORKSPACE, "sandbox": "workspace-write",
+                                                  "approvalPolicy": "on-request",
+                                                  "serviceName": "stage-relay-verify",
+                                                  "ephemeral": False})
+        thread_id = started.get("result", {}).get("thread", {}).get("id")
+        check("创建隔离 thread", bool(thread_id), started)
 
-    good = server.request("turn/start", {"threadId": thread_id, "model": sample["model"],
-                                         "effort": efforts[0],
-                                         "input": [{"type": "text", "text": "say ok",
-                                                    "text_elements": []}]})
-    check("受理模型自报的思考深度", "result" in good,
-          (good.get("error") or {}).get("message"))
-    # A value the model never advertised must be refused, not silently accepted.
-    bad = server.request("turn/start", {"threadId": thread_id, "model": sample["model"],
-                                        "effort": "definitely-not-an-effort",
-                                        "input": [{"type": "text", "text": "say ok",
-                                                   "text_elements": []}]})
-    check("拒绝未自报的思考深度", "error" in bad or "result" not in bad,
-          json.dumps(bad, ensure_ascii=False)[:300])
-finally:
-    server.close()
+        good = server.request("turn/start", {"threadId": thread_id, "model": sample["model"],
+                                             "effort": efforts[0],
+                                             "input": [{"type": "text", "text": "say ok",
+                                                        "text_elements": []}]})
+        check("受理模型自报的思考深度", "result" in good,
+              (good.get("error") or {}).get("message"))
+        # A value the model never advertised must be refused, not silently accepted.
+        bad = server.request("turn/start", {"threadId": thread_id, "model": sample["model"],
+                                            "effort": "definitely-not-an-effort",
+                                            "input": [{"type": "text", "text": "say ok",
+                                                       "text_elements": []}]})
+        check("拒绝未自报的思考深度", "error" in bad or "result" not in bad,
+              json.dumps(bad, ensure_ascii=False)[:300])
+    finally:
+        server.close()
 
-print(json.dumps({"results": [(n, ok) for n, ok, _ in results]}, ensure_ascii=False))
+    print(json.dumps({"results": [(n, ok) for n, ok, _ in results]}, ensure_ascii=False))

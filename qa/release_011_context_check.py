@@ -9,26 +9,14 @@ import base64
 import http.client
 import json
 import os
-import subprocess
 import time
 from pathlib import Path
 
+from qa_temp import packaged_panel
+
 root = Path(__file__).resolve().parent.parent
 exe = root / "release/StageRelay-0.1.1/Stage Relay/Stage Relay.exe"
-data = root / "qa/release-011-ctx-data"
-data.mkdir(exist_ok=True)
-workspace = data / "workspace"
-workspace.mkdir(exist_ok=True)
 port = 4361
-
-startup = subprocess.STARTUPINFO()
-startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-startup.wShowWindow = 0
-process = subprocess.Popen(
-    [str(exe), "--port", str(port), "--data-dir", str(data), "--app-home", str(data / "fake-home")],
-    startupinfo=startup, creationflags=subprocess.CREATE_NO_WINDOW,
-)
-
 
 def request(method, path, value=None, headers=None):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
@@ -44,7 +32,9 @@ def request(method, path, value=None, headers=None):
 EVIDENCE = "检查命令 python -m unittest discover -s tests -q 通过；" * 40
 
 
-def main():
+def main(data, check_health):
+    workspace = data / "workspace"
+    workspace.mkdir()
     until = time.monotonic() + 30
     while True:
         try:
@@ -54,6 +44,7 @@ def main():
             if time.monotonic() > until:
                 raise
             time.sleep(0.25)
+    check_health(health)
     assert health["version"] == "0.1.1", health
 
     _, _, headers = request("GET", "/")
@@ -67,9 +58,9 @@ def main():
     task = json.loads(request("POST", "/api/action", {"action": "task_create", "args": {
         "project_id": pid, "title": "板块", "acceptance": "命令通过", "owner": "deepseek"}}, panel)[1])["result"]
     request("POST", "/api/action", {"action": "dispatch", "args": {"project_id": pid}}, panel)
-    executor = {"Authorization": "Bearer " + token_for(panel, "deepseek"),
+    executor = {"Authorization": "Bearer " + token_for(data, "deepseek"),
                 "Content-Type": "application/json"}
-    planner = {"Authorization": "Bearer " + token_for(panel, "codex"),
+    planner = {"Authorization": "Bearer " + token_for(data, "codex"),
                "Content-Type": "application/json"}
     for n in range(6):
         request("POST", "/bridge", {"action": "report", "args": {
@@ -117,18 +108,11 @@ def main():
     }, ensure_ascii=False))
 
 
-def token_for(panel, agent):
+def token_for(data, agent):
     credentials = json.loads((data / "bridge-credentials.json").read_text(encoding="utf-8"))
     return credentials[agent]
 
 
-try:
-    main()
-finally:
-    process.terminate()
-    try:
-        process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait(timeout=3)
-
+if __name__ == "__main__":
+    with packaged_panel(exe, port) as (data, check_health):
+        main(data, check_health)

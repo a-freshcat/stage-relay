@@ -34,11 +34,9 @@ def make_store(directory: Path, demo_only: bool, real_title: str = ""):
 class StorageChoice(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="storage-choice-", dir=ROOT / "qa")
+        self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         assert self.root.is_relative_to((ROOT / "qa").resolve())
-
-    def tearDown(self):
-        self.temp.cleanup()
 
     def test_demo_only_dir_never_outranks_a_dir_with_real_projects(self):
         # The real failure layout: `python app.py` in the repo created a stray
@@ -96,11 +94,9 @@ class StorageChoice(unittest.TestCase):
 class PortOwnership(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="port-own-", dir=ROOT / "qa")
+        self.addCleanup(self.temp.cleanup)
         self.dir = Path(self.temp.name)
         assert self.dir.resolve().is_relative_to((ROOT / "qa").resolve())
-
-    def tearDown(self):
-        self.temp.cleanup()
 
     def test_second_panel_cannot_share_a_port(self):
         (self.dir / "a").mkdir()

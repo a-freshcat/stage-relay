@@ -10,14 +10,15 @@ import json
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
+
+from qa_temp import scratch
 
 ROOT = Path(__file__).resolve().parent.parent
 MODULES = ("domain.py", "runtime.py", "brief.py", "rules.py")
 
 CHILD = r'''
-import json, statistics, sys, time, tempfile, shutil
+import json, statistics, sys, time, tempfile
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from relay.domain import Store
@@ -79,14 +80,13 @@ for label, tasks, messages in (("small", 1, 1), ("long", 25, 40)):
         "inbox_project_bytes": len(json.dumps(mine, ensure_ascii=False).encode()),
         "events_in_project": len([e for e in store.snapshot()["events"] if e["project"] == pid]),
     }
-    shutil.rmtree(temp, ignore_errors=True)
 print(json.dumps(report, ensure_ascii=False))
 '''
 
 
 def run(source, label):
-    temp = Path(tempfile.mkdtemp(prefix="context-tree-", dir=ROOT / "qa"))
-    try:
+    with scratch("context-measure") as directory:
+        temp = Path(directory)
         (temp / "relay").mkdir()
         (temp / "relay" / "__init__.py").write_text('__version__ = "measured"\n', encoding="utf-8")
         for module in MODULES:
@@ -99,7 +99,7 @@ def run(source, label):
                 target.write_bytes(got.stdout)
             else:
                 shutil.copy(ROOT / "relay" / module, target)
-        result = subprocess.run([sys.executable, "-c", CHILD, str(temp), str(ROOT / "qa")],
+        result = subprocess.run([sys.executable, "-c", CHILD, str(temp), str(temp)],
                                 capture_output=True, text=True, check=False)
         if result.returncode:
             print(result.stdout[-3000:], result.stderr[-3000:])
@@ -113,8 +113,6 @@ def run(source, label):
                   f"wake_bytes={report[project]['wake_prompt_bytes']:>7} "
                   f"inbox_project_bytes={report[project]['inbox_project_bytes']:>7}")
         print(f"  written: {out.relative_to(ROOT)}")
-    finally:
-        shutil.rmtree(temp, ignore_errors=True)
 
 
 if __name__ == "__main__":

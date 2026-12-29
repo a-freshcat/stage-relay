@@ -123,6 +123,8 @@ def main():
                     ctypes.windll.user32.ShowWindow(existing, 9)
                     ctypes.windll.user32.SetForegroundWindow(existing)
                 return
+        from relay import desktop_queue
+        desktop_queue.configure(args.data_dir)
         store = Store(args.data_dir / "workspace.sqlite3")
         if not store.snapshot()["projects"]:
             store.apply("demo_create", {})
@@ -149,8 +151,9 @@ def main():
                 if existing:
                     ctypes.windll.user32.ShowWindow(existing, 9)
                     ctypes.windll.user32.SetForegroundWindow(existing)
-                return
-            raise RuntimeError(decision)
+                    return
+            else:
+                raise RuntimeError(decision)
         else:
             threading.Thread(target=server.serve_forever,daemon=True,name="StageRelayLocal").start()
             logging.getLogger(__name__).warning("panel data dir: %s", args.data_dir)

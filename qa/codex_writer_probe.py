@@ -9,16 +9,15 @@ Two things this settles, because the answer decides the whole fix:
 Only threads created here are touched; the real bound thread is never used.
 """
 import json
-import os
 import subprocess
 import sys
 import threading
 import time
 
+from qa_temp import scratch, stop_process
+
 CODEX = (r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1103.4239.0_x64__2p2nqsd0c76g0"
          r"\app\resources\codex.exe")
-WORKSPACE = os.path.abspath(r"qa\codex-writer-probe")
-os.makedirs(WORKSPACE, exist_ok=True)
 
 
 class Server:
@@ -75,7 +74,7 @@ class Server:
             self.proc.stdin.close()
         except OSError:
             pass
-        self.proc.terminate()
+        stop_process(self.proc)
 
 
 results = []
@@ -86,38 +85,39 @@ def check(name, ok, detail=""):
     print(("PASS " if ok else "FAIL ") + name + ("" if ok else f"  -> {str(detail)[:400]}"))
 
 
-first = Server("first")
-try:
-    started = first.request("thread/start", {"cwd": WORKSPACE, "sandbox": "workspace-write",
-                                             "approvalPolicy": "on-request",
-                                             "serviceName": "stage-relay-probe",
-                                             "ephemeral": False})
-    thread_id = started.get("result", {}).get("thread", {}).get("id")
-    check("在隔离目录创建 thread", bool(thread_id), started)
-    # Keep a turn alive so the thread is genuinely running.
-    turn = first.request("turn/start", {"threadId": thread_id,
-                                        "input": [{"type": "text", "text": "sleep briefly",
-                                                   "text_elements": []}]})
-    check("thread 处于运行中", "result" in turn, turn)
-    # Same process re-resuming a running thread: documented as "rejoins".
-    again = first.request("thread/resume", {"threadId": thread_id, "excludeTurns": True,
-                                            "cwd": WORKSPACE})
-    rejoined = "result" in again
-    check("同进程 resume 运行中 thread 为重新加入", rejoined,
-          again.get("error") or again.get("result", {}).get("thread", {}).get("id"))
-
-    # A second app-server against the same thread is the real contention case.
-    second = Server("second")
+with scratch("codex-writer") as WORKSPACE:
+    first = Server("first")
     try:
-        other = second.request("thread/resume", {"threadId": thread_id, "excludeTurns": True,
-                                                 "cwd": WORKSPACE})
-        message = json.dumps(other, ensure_ascii=False)
-        check("第二进程 resume 的真实结果", True, message[:400])
-        print("   second result:", message[:400])
-        print("   second stderr:", json.dumps(second.errors[-3:], ensure_ascii=False)[:400])
-    finally:
-        second.close()
-finally:
-    first.close()
+        started = first.request("thread/start", {"cwd": WORKSPACE, "sandbox": "workspace-write",
+                                                 "approvalPolicy": "on-request",
+                                                 "serviceName": "stage-relay-probe",
+                                                 "ephemeral": False})
+        thread_id = started.get("result", {}).get("thread", {}).get("id")
+        check("在隔离目录创建 thread", bool(thread_id), started)
+        # Keep a turn alive so the thread is genuinely running.
+        turn = first.request("turn/start", {"threadId": thread_id,
+                                            "input": [{"type": "text", "text": "sleep briefly",
+                                                       "text_elements": []}]})
+        check("thread 处于运行中", "result" in turn, turn)
+        # Same process re-resuming a running thread: documented as "rejoins".
+        again = first.request("thread/resume", {"threadId": thread_id, "excludeTurns": True,
+                                                "cwd": WORKSPACE})
+        rejoined = "result" in again
+        check("同进程 resume 运行中 thread 为重新加入", rejoined,
+              again.get("error") or again.get("result", {}).get("thread", {}).get("id"))
 
-print(json.dumps({"results": [(n, ok) for n, ok, _ in results]}, ensure_ascii=False))
+        # A second app-server against the same thread is the real contention case.
+        second = Server("second")
+        try:
+            other = second.request("thread/resume", {"threadId": thread_id, "excludeTurns": True,
+                                                     "cwd": WORKSPACE})
+            message = json.dumps(other, ensure_ascii=False)
+            check("第二进程 resume 的真实结果", True, message[:400])
+            print("   second result:", message[:400])
+            print("   second stderr:", json.dumps(second.errors[-3:], ensure_ascii=False)[:400])
+        finally:
+            second.close()
+    finally:
+        first.close()
+
+    print(json.dumps({"results": [(n, ok) for n, ok, _ in results]}, ensure_ascii=False))

@@ -89,6 +89,7 @@ def project_summary(project):
         "closed_at": project.get("closed_at"),
         "retention_days": project.get("retention_days"),
         "assignments": project.get("assignments", {}),
+        **({"discussion": True, "discussion_members": project["discussion_members"]} if project.get("discussion") else {}),
         "workspace": project.get("workspace", ""),
         "summary_requested": project.get("summary_requested", False),
         "review_epoch": project.get("review_epoch", 0),
@@ -128,18 +129,37 @@ def task_view(task, preview=False):
     view["evidence"] = _clip(task.get("evidence", ""), limit)
     view["review"] = _clip(task.get("review", ""), limit)
     view["review_history"] = len(task.get("review_history", []) or [])
+    if task.get("steps"):
+        view["steps"] = [{"label": s.get("label", ""), "done": bool(s.get("done"))} for s in task["steps"][:12]]
+    if task.get("progress"):
+        prog = task["progress"]
+        view["progress"] = {
+            "phase": prog.get("phase", ""),
+            "step": _clip(prog.get("step", ""), EXCERPT),
+            "note": _clip(prog.get("note", ""), EXCERPT),
+            "updated": prog.get("updated"),
+        }
     if preview:
         view["full_evidence_via"] = "relay_task"
     return view
 
 
-def issue_view(issue, message_id=None):
+def issue_view(issue, message_id=None, roundtable=None):
     if not issue:
         return None
     messages = [m for m in issue.get("messages", []) if not m.get("archived")]
     focus = find(messages, message_id) if message_id else None
-    picks = [focus] if focus else messages[-1:]
-    return {
+    if roundtable:
+        # In sequential roundtable turns, let the next speaker see the latest
+        # replies from this round (up to 4) without needing an extra tool call.
+        tail_picks = messages[-4:]
+        if focus and all(m["id"] != focus["id"] for m in tail_picks):
+            picks = [focus, *tail_picks[-3:]]
+        else:
+            picks = tail_picks
+    else:
+        picks = [focus] if focus else messages[-1:]
+    out = {
         "id": issue["id"], "title": issue["title"], "status": issue["status"],
         "members": issue["members"], "task_ids": issue.get("task_ids", []),
         "archived": issue.get("archived", False), "created": issue.get("created"),
@@ -148,31 +168,51 @@ def issue_view(issue, message_id=None):
         "messages_total": len(messages),
         "focus_messages": [
             {"id": m["id"], "actor": m["actor"], "created": m.get("created"),
-             "body": _clip(m.get("body", "")) if focus else _clip(m.get("body", ""), EXCERPT),
+             "body": _clip(m.get("body", "")) if focus and m["id"] == focus["id"] else _clip(m.get("body", ""), EXCERPT),
+             **({"stance": m["stance"]} if m.get("stance") else {}),
+             **({"reply_to": m["reply_to"]} if m.get("reply_to") else {}),
              "attachments": [f.get("name") for f in m.get("attachments", [])],
              "decision": m.get("decision", False)}
             for m in picks
         ],
         "read_hint": "全部历史消息用 relay_project 的 issue_id 读取。",
     }
+    if issue.get("agenda"):
+        out["agenda"] = issue["agenda"]
+    if issue.get("order"):
+        o = issue["order"]
+        out["order"] = {k: o.get(k) for k in ("mode", "moderator", "max_rounds", "round", "current_speaker", "queue", "spoken", "awaiting_moderator")}
+    return out
 
 
-def chat_view(project, message_id=None):
+def chat_view(project, message_id=None, roundtable=None):
     messages = [m for m in project.get("chat", []) if not m.get("archived")]
     focus = find(messages, message_id) if message_id else None
-    picks = [focus] if focus else messages[-1:]
+    if roundtable:
+        tail_picks = messages[-4:]
+        picks = [focus, *tail_picks[-3:]] if (focus and all(m["id"] != focus["id"] for m in tail_picks)) else tail_picks
+    else:
+        picks = [focus] if focus else messages[-1:]
     tail, total = chat_tail(project)
-    return {
+    out = {
         "messages_total": total,
         "focus_messages": [
             {"id": m["id"], "actor": m["actor"], "created": m.get("created"),
-             "body": _clip(m.get("body", "")),
+             "body": _clip(m.get("body", "")) if focus and m["id"] == focus["id"] else _clip(m.get("body", ""), EXCERPT),
+             **({"stance": m["stance"]} if m.get("stance") else {}),
+             **({"reply_to": m["reply_to"]} if m.get("reply_to") else {}),
              "attachments": [f.get("name") for f in m.get("attachments", [])]}
             for m in picks
         ],
         "recent": tail if not focus else [],
         "read_hint": "完整群聊用 relay_project 读取。",
     }
+    if project.get("chat_agenda"):
+        out["agenda"] = project["chat_agenda"]
+    if project.get("chat_order"):
+        o = project["chat_order"]
+        out["order"] = {k: o.get(k) for k in ("mode", "moderator", "max_rounds", "round", "current_speaker", "queue", "spoken", "awaiting_moderator")}
+    return out
 
 
 def brief(project, agent, kind, actor, detail, seq=None):
@@ -186,19 +226,40 @@ def brief(project, agent, kind, actor, detail, seq=None):
             "detail": trimmed(detail, PREVIEW if preview else SHORT),
         },
     }
+    workspace = project.get("discussion_workspaces", {}).get(agent)
+    if workspace:
+        data["project"]["workspace"] = workspace
     context = {}
+    rt_info = detail.get("roundtable")
+    issue_obj = find(project.get("issues", []), detail.get("issue_id"))
+    agenda = (issue_obj.get("agenda") if issue_obj else None) or (
+        project.get("chat_agenda") if kind in {"project_message", "record_archive", "record_restore", "converge_request"} else None
+    )
+    if agenda:
+        context["agenda"] = agenda
     task = task_view(find(project.get("tasks", []), detail.get("task_id")), preview=preview)
     if task:
         context["task"] = task
-    issue = issue_view(find(project.get("issues", []), detail.get("issue_id")), detail.get("message_id"))
+    issue = issue_view(issue_obj, detail.get("message_id"), roundtable=rt_info or (kind == "converge_request"))
     if issue:
         context["issue"] = issue
-    if kind in {"project_message", "record_archive", "record_restore"}:
-        context["chat"] = chat_view(project, detail.get("message_id"))
+    if kind in {"project_message", "record_archive", "record_restore", "converge_request"} and not detail.get("issue_id"):
+        context["chat"] = chat_view(project, detail.get("message_id"), roundtable=rt_info or (kind == "converge_request"))
     if kind in {"summary_request", "summary_submit"} and project.get("summary"):
         context["summary"] = _clip(project["summary"].get("body", ""))
     if context:
         data["context"] = context
+    if rt_info:
+        data["roundtable"] = rt_info
+    if kind in {"project_message", "message"}:
+        focused = (context.get("chat") or issue or {}).get("focus_messages", [])
+        message_id = detail.get("message_id")
+        if any(m["id"] == message_id and m.get("attachments") for m in focused):
+            args = {"project_id": project["id"], "message_id": message_id}
+            if kind == "message":
+                args["issue_id"] = detail["issue_id"]
+            data["attachment_reader"] = {"tool": "relay_attachments", "arguments": args,
+                                         "hint": "按工具返回的本机路径只读打开原件。"}
     reply = reply_target(project, agent, kind, detail, seq)
     if reply:
         data["reply"] = reply
@@ -207,19 +268,32 @@ def brief(project, agent, kind, actor, detail, seq=None):
 
 
 def reply_target(project, agent, kind, detail, seq):
-    """Where this wake must be answered, when answering is required.
-
-    A native session's own output is not forwarded, so a member that finishes the
-    work and says nothing in the thread leaves the sender without an answer. The
-    wake therefore names the exact tool and thread instead of leaving it to be
-    inferred from prose — and it is only emitted when this member was addressed,
-    so an ordinary wake is not turned into an obligation to reply.
-
-    Returns None when no reply is required of this member for this event.
-    """
+    if kind == "converge_request":
+        if agent not in (detail.get("wake_recipients") or detail.get("recipients") or []):
+            return None
+        extra_note = detail.get("note")
+        exp = "用户请你起草讨论收敛小结与 2~4 个方案选项；调用 relay_converge 并带上 request_id 提交草稿供用户审改运行。"
+        if extra_note:
+            exp += f" 用户补充要求：{extra_note}"
+        return {
+            "tool": "relay_converge",
+            "project_id": project.get("id"),
+            **({"issue_id": detail.get("issue_id")} if detail.get("issue_id") else {}),
+            "request_id": detail.get("request_id"),
+            "expectation": exp,
+        }
     if kind not in {"message", "project_message"}:
         return None
-    addressed = detail.get("mentions") or detail.get("recipients") or []
+    rt = detail.get("roundtable")
+    if rt and rt.get("step") == "converge" and rt.get("moderator") == agent:
+        return {
+            "tool": "relay_converge",
+            "project_id": project.get("id"),
+            **({"issue_id": detail.get("issue_id")} if detail.get("issue_id") else {}),
+            "trigger_event": seq,
+            "expectation": rt.get("expectation") or "本轮讨论已完成，请用 relay_converge 提交讨论小结与 A/B 选项交用户决定。",
+        }
+    addressed = detail.get("mentions") or detail.get("wake_recipients") or detail.get("recipients") or []
     explicit = agent in addressed or detail.get("mentions_user")
     if not explicit:
         return None
@@ -230,7 +304,7 @@ def reply_target(project, agent, kind, detail, seq):
             "trigger_event": seq,
             "trigger_message": detail.get("message_id"),
             "thread": "project",
-            "expectation": "处理完后回到项目群聊回复；只确认收到也要回一句。",
+            "expectation": "处理完后回到项目群聊回复（首行可带立场【同意/补充/反对/提问】并传 reply_to）；只确认收到也要回一句。",
         }
     return {
         "tool": "relay_send_message",
@@ -239,5 +313,5 @@ def reply_target(project, agent, kind, detail, seq):
         "trigger_event": seq,
         "trigger_message": detail.get("message_id"),
         "thread": "issue",
-        "expectation": "处理完后回到这个议题回复；只确认收到也要回一句。",
+        "expectation": "处理完后回到这个议题回复（首行可带立场【同意/补充/反对/提问】并传 reply_to）；只确认收到也要回一句。",
     }

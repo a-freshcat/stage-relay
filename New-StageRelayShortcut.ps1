@@ -37,7 +37,7 @@ $shortcut.WorkingDirectory = $exe.DirectoryName
 $shortcut.Arguments = $launchArguments
 $shortcut.IconLocation = $exe.FullName + ',0'
 $shortcut.Description = 'Open Stage Relay'
-$shortcut.Hotkey = 'CTRL+ALT+R'
+$shortcut.Hotkey = ''
 $shortcut.Save()
 
 $linkPath

@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "probe": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/server.cjs"
+      ]
+    }
+  }
+}

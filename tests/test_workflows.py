@@ -473,6 +473,7 @@ class Workflows(unittest.TestCase):
         self.act("assign", assignments={"planner": "codex", "executor": "deepseek",
                                         "reporter": "codex"})
         i = self.issue()
+        self.act("message", issue_id=i["id"], body="@codex @deepseek 开始核对")
         for n in range(3):
             self.act("message", "codex", issue_id=i["id"], body="进度第 %d 条" % n)
         self.act("message", "deepseek", issue_id=i["id"], body="@codex 请核验这一项")
@@ -493,6 +494,7 @@ class Workflows(unittest.TestCase):
         self.act("assign", assignments={"planner": "codex", "executor": "deepseek",
                                         "reporter": "codex"})
         i = self.issue()
+        self.act("message", issue_id=i["id"], body="@codex @deepseek 开始核对")
         for n in range(10):
             self.act("message", "deepseek", issue_id=i["id"], body="@codex 第 %d 次" % n)
             if n < 9:
@@ -513,6 +515,7 @@ class Workflows(unittest.TestCase):
         self.act("assign", assignments={"planner": "codex", "executor": "deepseek",
                                         "reporter": "codex"})
         i = self.issue()
+        self.act("message", issue_id=i["id"], body="@codex @deepseek 开始核对")
         for n in range(3):
             self.act("message", "codex", issue_id=i["id"], body="进度第 %d 条" % n)
         self.act("message", "deepseek", issue_id=i["id"], body="@codex 请核验这一项")
@@ -529,6 +532,7 @@ class Workflows(unittest.TestCase):
         self.act("assign", assignments={"planner": "codex", "executor": "deepseek",
                                         "reporter": "codex"})
         i = self.issue()
+        self.act("message", issue_id=i["id"], body="@codex @deepseek 开始核对")
         for n in range(9):
             self.act("message", "deepseek", issue_id=i["id"], body="@codex 第 %d 次" % n)
         self.poll_for("codex")
@@ -542,6 +546,49 @@ class Workflows(unittest.TestCase):
         with self.runtime.store.connect() as db:
             self.assertEqual([r[0] for r in db.execute(
                 "SELECT seq FROM native_deferred WHERE agent='codex'")], [])
+
+    def test_issue_wakes_follow_user_scope_even_after_agent_mentions(self):
+        i = self.act("issue_create", "deepseek", title="验收", body="请用户决定分工",
+                     members=["codex", "deepseek", "antigravity"])
+        self.assertEqual(self.poll_for("antigravity", app="antigravity"), [])
+        self.act("message", issue_id=i["id"], body="@codex @deepseek 开始验收")
+        unauthorized = self.act("message", "codex", issue_id=i["id"],
+                                body="@antigravity 请执行")
+        self.assertEqual(self.poll_for("antigravity", app="antigravity"), [])
+        self.act("message", "codex", issue_id=i["id"], body="@deepseek 请核对")
+        self.assertEqual(self.poll_for("deepseek", app="dsh")[0]["kind"], "message")
+
+        self.act("message", issue_id=i["id"], body="@antigravity 请独立检查")
+        jobs = self.poll_for("antigravity", app="antigravity")
+        self.assertEqual(len(jobs), 1)
+        self.assertNotIn(unauthorized["id"], jobs[0]["prompt"])
+        self.assertEqual(jobs[0]["brief"]["event"]["actor"], "user")
+
+    def test_issue_scope_rechecks_an_already_queued_message(self):
+        i = self.act("issue_create", title="验收", body="讨论", members=["deepseek", "antigravity"])
+        runtime = self.runtime
+        session = {"id": "gravity", "status": "idle", "workspace": self.temp.name}
+        app = {"app": "antigravity", "sessions": [session]}
+        runtime.poll("antigravity", app)
+        runtime.bind(self.pid, "antigravity", "gravity")
+        self.act("message", "deepseek", issue_id=i["id"], body="@antigravity 看一下")
+        runtime.poll("antigravity", {**app, "sessions": [{**session, "status": "running"}]})
+        with self.store.connect() as db:
+            self.assertTrue(db.execute("SELECT 1 FROM native_jobs WHERE status='queued'").fetchone())
+        self.act("message", issue_id=i["id"], body="@deepseek 你来处理")
+        self.assertEqual(runtime.poll("antigravity", app)["jobs"], [])
+        with self.store.connect() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM native_jobs WHERE status='queued'").fetchone())
+
+    def test_agents_cannot_change_owners_or_dispatch_boards(self):
+        task = self.task(owner="deepseek")
+        with self.assertRaises(Invalid):
+            self.act("assign", "codex", assignments={"executor": "antigravity"})
+        with self.assertRaises(Invalid):
+            self.act("task_edit", "codex", task_id=task["id"], owner="antigravity")
+        with self.assertRaises(Invalid):
+            self.act("dispatch", "codex")
+        self.assertEqual(self.project()["tasks"][0]["owner"], "deepseek")
 
     def test_the_panel_button_alone_wakes_the_reporter(self):
         """The wake whitelist must include the request, or the button does nothing.

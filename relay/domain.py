@@ -7,14 +7,17 @@ until its assigned application explicitly acknowledges it through the bridge.
 from __future__ import annotations
 
 import json
+import mimetypes
 import re
 import secrets
 import sqlite3
+import stat
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import brief, rules
+from . import brief, discussion_order as dorder, rules
 
 
 def now():
@@ -28,6 +31,7 @@ def uid(prefix):
 # How a message can address the user themselves. The panel shows a red dot with a
 # count for these, and clears it once the message has actually been looked at.
 USER_LABELS = {"user", "我", "你", "群主", "用户"}
+ISSUE_SCOPED_KINDS = frozenset({"message", "issue_create", "invite", "resolve"})
 
 
 class Invalid(ValueError):
@@ -40,11 +44,43 @@ def text(value, label="内容", limit=10000):
     return value.strip()
 
 
+def clean_steps(raw):
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise Invalid("子步骤清单必须是列表。")
+    items = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise Invalid("每条子步骤必须是文本。")
+        label = item.strip()
+        if not label:
+            continue
+        if len(label) > 120:
+            raise Invalid("单条子步骤不能超过 120 字。")
+        items.append(label)
+    if len(items) > 12:
+        raise Invalid("子步骤清单最多 12 项。")
+    return items
+
+
 def get(items, item_id, label):
     found = next((item for item in items if item["id"] == item_id), None)
     if found is None:
         raise Invalid(f"找不到{label}，请刷新后重试。")
     return found
+
+
+def issue_dispatch_members(issue):
+    """Members the user has asked to participate in this issue round."""
+    request = next((m for m in reversed(issue["messages"])
+                    if m["actor"] == "user" and not m.get("decision") and not m.get("archived")), None)
+    if request is None:
+        allowed = set()
+    else:
+        audience = request.get("audience")
+        allowed = set(audience["ids"] if audience is not None else issue["members"])
+    return (allowed | set(issue.get("wake_invites", []))) & set(issue["members"])
 
 
 def initial_state():
@@ -66,6 +102,12 @@ def make_project(title, goal, assignments, demo=False, workspace=""):
         "tasks": [], "issues": [], "chat": [], "summary": None, "summary_requested": False,
         "closed": False, "closed_at": None, "retention_days": None,
     }
+
+
+def project_members(project):
+    return (set(project["assignments"].values()) | set(project.get("discussion_members", []))
+            | {t["owner"] for t in project["tasks"]}
+            | {m for issue in project["issues"] for m in issue["members"]})
 
 
 class Store:
@@ -112,6 +154,7 @@ class Store:
             # Follow-up reports are requested by hand, so the panel must be able to
             # show "还没有任何跟进汇报" instead of guessing from a missing key.
             project.setdefault("reports", [])
+            project.setdefault("standby_members", [])
             project.setdefault("closed", False)
             project.setdefault("closed_at", None)
             project.setdefault("retention_days", None)
@@ -138,6 +181,16 @@ class Store:
     @staticmethod
     def _event(db, project, kind, actor, detail):
         db.execute("INSERT INTO events(project,kind,actor,body,created) VALUES(?,?,?,?,?)", (project, kind, actor, json.dumps(detail, ensure_ascii=False), now()))
+
+    def events_since(self, after=0, limit=100):
+        with self.connect() as db:
+            latest = db.execute("SELECT coalesce(max(seq), 0) FROM events").fetchone()[0]
+            rows = db.execute(
+                "SELECT seq, project, kind, actor, body, created FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+                (int(after), int(limit)),
+            ).fetchall()
+        items = [dict(seq=r[0], project=r[1], kind=r[2], actor=r[3], detail=json.loads(r[4]), created=r[5]) for r in rows]
+        return latest, items
 
     def inbox(self, agent_id, after=None, full=False, ack=None):
         """Incremental read: no `after` means "continue from my acknowledged point".
@@ -179,12 +232,17 @@ class Store:
             else:
                 start = confirmed
             rows = db.execute("SELECT seq, project, kind, actor, body, created FROM events WHERE seq>? ORDER BY seq LIMIT 250", (start,)).fetchall()
-        projects = [p for p in state["projects"] if not p["demo"] and (agent_id in p["assignments"].values() or any(t["owner"] == agent_id for t in p["tasks"]) or any(agent_id in i["members"] for i in p["issues"]))]
+        projects = [p for p in state["projects"] if not p["demo"] and agent_id in project_members(p)]
         project_ids = {p["id"] for p in projects}
+        authorized_issues = {i["id"] for p in projects for i in p["issues"]
+                             if not i.get("archived") and agent_id in issue_dispatch_members(i)}
         events = []
         for seq, project, kind, actor, body, created in rows:
             detail = json.loads(body)
-            if project in project_ids and agent_id in detail.get("recipients", []):
+            issue_id = detail.get("issue_id")
+            if issue_id and kind in ISSUE_SCOPED_KINDS and issue_id not in authorized_issues:
+                continue
+            if project in project_ids and agent_id in detail.get("wake_recipients", detail.get("recipients", [])):
                 events.append(dict(seq=seq, project=project, kind=kind, actor=actor, detail=brief.trimmed(detail), created=created))
         cursor = rows[-1][0] if rows else revision
         return {
@@ -199,8 +257,8 @@ class Store:
             "next_ack": cursor,
             "ack_hint": "确认收到后再调用时传 ack=<next_ack>；不传则下次仍从同一位置开始。",
             "has_more": len(rows) == 250,
-            "page": {"size": 250, "returned": len(rows), "next_after": cursor,
-                     "note": "还有更多事件时用 after=<next_after> 继续读取，不丢事件。"},
+            "page": {"size": 250, "scanned": len(rows), "returned": len(events), "next_after": cursor,
+                     "note": "游标是全局扫描位置，包含连接等记录。只查询 events 明列的 project 和 seq，禁止按游标范围猜测事件号。has_more 为真时用 after=<next_after> 翻页。"},
             "rules": {"version": rules.VERSION, "digest": rules.digest(agent_id), "tool": "relay_rules"},
             "read": {
                 "project": "relay_project project_id=… 读取完整项目（含全部证据、群聊与议题历史）",
@@ -222,9 +280,7 @@ class Store:
             state = self._state(db.execute("SELECT body FROM workspace WHERE id=1").fetchone()[0])
         get(state["agents"], agent_id, "成员")
         project = get(state["projects"], project_id, "任务")
-        mine = (agent_id in project["assignments"].values()
-                or any(t["owner"] == agent_id for t in project["tasks"])
-                or any(agent_id in i["members"] for i in project["issues"]))
+        mine = agent_id in project_members(project)
         if project["demo"] or not mine:
             raise Invalid("你不属于此任务，无法读取。")
         return project
@@ -252,6 +308,50 @@ class Store:
             if found:
                 return found
         raise Invalid("找不到这条消息，或它不属于该项目。")
+
+    def read_attachments(self, agent_id, project_id, message_id, issue_id=None):
+        """Resolve only files already attached to a message this member can access."""
+        project = self.readable(agent_id, project_id)
+        thread = project.get("chat", []) if issue_id is None else []
+        message = next((m for m in thread if m["id"] == message_id and not m.get("archived")), None)
+        if message is None:
+            for issue in project["issues"]:
+                if (issue_id is not None and issue_id != issue["id"]) or issue.get("archived") or agent_id not in issue["members"]:
+                    continue
+                message = next((m for m in issue["messages"] if m["id"] == message_id and not m.get("archived")), None)
+                if message is not None:
+                    break
+        if message is None:
+            raise Invalid("找不到可读取附件的消息，或当前成员无权访问。")
+
+        data_dir = self.path.parent.resolve()
+        root = data_dir / "uploads"
+        files = []
+        for attachment in message.get("attachments", []):
+            file_id = attachment.get("id")
+            if not isinstance(file_id, str) or not re.fullmatch(r"[0-9a-f]{24}", file_id):
+                raise Invalid("消息中有无效的附件标识。")
+            source = root / file_id
+            manifest = root / f"{file_id}.json"
+            try:
+                if root.resolve(strict=True) != root:
+                    raise Invalid("附件存放目录已重定向。")
+                for path in (source, manifest):
+                    info = path.lstat()
+                    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        raise Invalid("附件文件路径已重定向。")
+                meta = json.loads(manifest.read_text(encoding="utf-8"))
+                if (not isinstance(meta, dict) or meta.get("id") != file_id
+                        or meta.get("project") not in {None, project_id}
+                        or attachment.get("project") not in {None, project_id}):
+                    raise Invalid("附件归属与消息不一致。")
+                name = meta["name"]
+                files.append({"id": file_id, "name": name, "size": source.stat().st_size,
+                              "mime_type": mimetypes.guess_type(name)[0] or "application/octet-stream",
+                              "local_path": str(source)})
+            except (OSError, KeyError, TypeError, json.JSONDecodeError) as error:
+                raise Invalid("附件原件或登记记录已不可用。") from error
+        return {"message_id": message_id, "attachments": files}
 
     def read_list(self, agent_id, project_id, kind, offset=0, limit=50, issue_id=None):
         """Paged listing, so one entry never costs a whole project read.
@@ -345,7 +445,7 @@ class Store:
         # summary nobody gets. The handler still checks the role and refuses when
         # the supervisor is itself the reporter.
         user_actions = {"project_create", "workspace_set", "demo_create", "demo_reset", "setup_record", "agent_save", "assign", "task_create", "task_edit", "dispatch", "pause", "resolve", "accept", "invite", "remove_member", "project_close", "record_archive", "record_restore", "project_forget", "project_restore", "report_request"}
-        user_actions.add("parallel_configure")
+        user_actions.update({"discussion_create", "discussion_confirm", "project_model_set", "parallel_configure", "stall_threshold_set", "thread_agenda_set", "thread_order_set", "standby_set", "converge_request", "issue_merge_archive"})
         if action in user_actions and actor != "user":
             raise Invalid("这项操作由用户决定。")
         if action == "setup_record":
@@ -378,13 +478,52 @@ class Store:
             member["session"] = text(a.get("session", "MCP session"), "会话", 200)
             self._event(db, None, action, actor, {"name": member["name"]})
             return {"agent": member, "notice": "这是协作信箱。请主动读取 relay_inbox；本接口不会自行唤醒已结束的应用会话。"}
+        if action == "discussion_create":
+            ids = a.get("members")
+            if not isinstance(ids, list) or not ids or any(not isinstance(m, str) for m in ids):
+                raise Invalid("至少选择一位讨论成员。")
+            ids = list(dict.fromkeys(ids))
+            for member_id in ids:
+                get(state["agents"], member_id, "讨论成员")
+            goal = text(a.get("goal"), "需求或案例", 6000)
+            title = text(a.get("title") or goal.splitlines()[0][:60], "讨论名称", 100)
+            p = make_project(title, goal, {})
+            p.update(discussion=True, discussion_members=ids,
+                     models=self._models(state, ids, a.get("models", {})))
+            antigravity_session = a.get("antigravity_session")
+            if antigravity_session:
+                if ("antigravity" not in ids or not isinstance(antigravity_session, str)
+                        or a.get("workspace")):
+                    raise Invalid("选择 Antigravity 会话时，请勾选该成员并沿用会话的工作区。")
+                from .runtime import Runtime
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE name='native_hosts'").fetchone():
+                    raise Invalid("Antigravity 原生连接尚未就绪。")
+                Runtime.bind_discussion_antigravity(db, p, antigravity_session)
+            elif a.get("workspace"):
+                p["workspace"] = self._workspace(a["workspace"])
+            else:
+                workspace = self.path.parent / "discussions" / p["id"]
+                workspace.mkdir(parents=True)
+                p["workspace"] = str(workspace.resolve())
+            state["projects"].append(p)
+            self._apply(db, state, "project_message",
+                        {"project_id": p["id"], "body": goal, "mentions": ids}, actor)
+            return p
         if action in {"project_create", "demo_create"}:
             assignments = a.get("assignments", {"planner": "codex", "executor": "deepseek", "reporter": "antigravity" if action=='demo_create' else "codex"})
             self._assignments(state, assignments)
             title = text(a.get("title", "任务管理面板"), "任务名称", 100)
             goal = text(a.get("goal", "完成一个任务管理面板，明确记录方案、执行结果与交付依据。"), "目标", 6000)
+            models = self._models(state, assignments.values(), a.get("models", {}))
             workspace = self._workspace(a.get("workspace"), a.get("create_workspace") is True) if action == "project_create" else ""
             p = make_project(title, goal, assignments, action == "demo_create", workspace)
+            if models:
+                p["models"] = models
+            valid_agents = {ag["id"] for ag in state["agents"]}
+            if a.get("order") is not None:
+                p["chat_order"] = dorder.clean_order(a.get("order"), valid_agents, None, Invalid)
+            if a.get("agenda") is not None:
+                p["chat_agenda"] = dorder.clean_agenda(a.get("agenda"), valid_agents, actor, Invalid)
             state["projects"].append(p)
             if p["demo"]:
                 self._demo(p)
@@ -404,7 +543,7 @@ class Store:
             self._event(db, project_id, action, actor, {"text": f"用户把项目记录移回列表：{project['title']}", "project": project_id, "recipients": sorted(set(project["assignments"].values()))})
             return {"restored": project_id, "title": project["title"]}
         p = get(state["projects"], a.get("project_id"), "任务")
-        members = set(p["assignments"].values()) | {t["owner"] for t in p["tasks"]} | {m for i in p["issues"] for m in i["members"]}
+        members = project_members(p)
         if action=='review':members.update(p.get('reviewer_history',[]))
         if actor != "user" and (p["demo"] or actor not in members):
             raise Invalid("你不属于此任务，或此任务仅为演示。")
@@ -428,10 +567,27 @@ class Store:
             # A closed project keeps its history readable and exportable, but no
             # action may add work, revoke decisions, or wake members again.
             raise Invalid("任务已结束：只能查看与导出，不能再派发、汇报或改动。")
+        if p.get("discussion"):
+            if action == "discussion_confirm":
+                return self._confirm_discussion(db, state, p, a, actor)
+            if action not in {"project_message", "project_model_set", "record_archive", "record_restore", "pause", "project_close"}:
+                raise Invalid("请先确认讨论方案并完成项目分工。")
+        elif action == "discussion_confirm":
+            raise Invalid("该讨论已转为正式项目。")
         recipients = list(members)
         detail = {"recipients": recipients}
         result = p
-        if action in {"record_archive", "record_restore"}:
+        if action == "project_model_set":
+            member_id = a.get("agent_id")
+            if not isinstance(member_id, str) or member_id not in members:
+                raise Invalid("请选择此项目的成员。")
+            models = p.setdefault("models", {})
+            if a.get("selection") is None:
+                models.pop(member_id, None)
+            else:
+                models.update(self._models(state, members, {member_id: a["selection"]}))
+            detail.update(text="用户更新了项目会话模型", recipients=[])
+        elif action in {"record_archive", "record_restore"}:
             kind = a.get("kind")
             if kind not in {"project_message", "issue_message", "issue", "task"}:
                 raise Invalid("请选择群聊消息、议题消息、议题或工作板块。")
@@ -507,7 +663,10 @@ class Store:
             detail.update(text="用户调整了职责分工", recipients=list(set(recipients) | set(a["assignments"].values())))
         elif action == "task_create":
             get(state["agents"], a.get("owner"), "负责人")
+            step_labels = clean_steps(a.get("steps"))
             task = {"id": uid("task"), "title": text(a.get("title"), "板块名称", 150), "acceptance": text(a.get("acceptance"), "验收条件", 3000), "owner": a["owner"], "status": "todo", "evidence": "", "review": "", "dispatched": False}
+            if step_labels:
+                task["steps"] = [{"label": label, "done": False} for label in step_labels]
             p["tasks"].append(task)
             p["summary_requested"] = False
             p["summary"] = None
@@ -519,8 +678,21 @@ class Store:
                 raise Invalid("已派发的板块不能改写分工，请新增板块交接。")
             get(state["agents"], a.get("owner"), "负责人")
             t.update(title=text(a.get("title"), "板块名称", 150), acceptance=text(a.get("acceptance"), "验收条件", 3000), owner=a["owner"])
+            if "steps" in a:
+                step_labels = clean_steps(a.get("steps"))
+                if step_labels:
+                    t["steps"] = [{"label": label, "done": False} for label in step_labels]
+                else:
+                    t.pop("steps", None)
             result = t
             detail.update(text=f"更新板块：{t['title']}")
+        elif action == "stall_threshold_set":
+            minutes = a.get("minutes")
+            if not isinstance(minutes, int) or isinstance(minutes, bool) or not 0 <= minutes <= 240:
+                raise Invalid("停滞提示阈值请填写 0-240 分钟（0 表示关闭）。")
+            p["stall_minutes"] = minutes
+            detail.update(text=f"停滞提示阈值设为 {minutes} 分钟" if minutes else "已关闭停滞提示", minutes=minutes, recipients=[])
+            result = {"stall_minutes": minutes}
         elif action == "parallel_configure":
             from . import parallel
             result = parallel.configure(db, state, p, a)
@@ -577,6 +749,83 @@ class Store:
                 cancelled=cancelled, retention_days=days,
             )
             result = p
+        elif action == "progress":
+            t = get(p["tasks"], a.get("task_id"), "工作板块")
+            if actor != t["owner"]:
+                raise Invalid("只能上报自己负责的板块进展。")
+            if t.get("archived"):
+                raise Invalid("此工作板块已回收。")
+            if p.get("closed"):
+                raise Invalid("任务已结束，不能再上报进展。")
+            if p["paused"]:
+                raise Invalid("用户已暂停，请停止推进。")
+            if not t["dispatched"]:
+                raise Invalid("用户尚未派发此板块。")
+            if t["status"] in {"done", "cancelled"}:
+                raise Invalid("板块已结束或已验收，不能再更新进展。")
+            if t["status"] == "review":
+                raise Invalid("板块已提交核验，如需返修请等待监督者交回。")
+            raw_phase = a.get("phase")
+            step = a.get("step", "")
+            note = a.get("note", "")
+            if step is None:
+                step = ""
+            if note is None:
+                note = ""
+            if not isinstance(step, str) or len(step.strip()) > 120:
+                raise Invalid("当前步骤名称不能超过 120 字。")
+            if not isinstance(note, str) or len(note.strip()) > 1000:
+                raise Invalid("进展说明不能超过 1000 字。")
+            step, note = step.strip(), note.strip()
+            new_steps = clean_steps(a.get("steps")) if "steps" in a else None
+            done_steps = clean_steps(a.get("done_steps")) if "done_steps" in a else None
+            step_done = a.get("step_done")
+            if step_done is not None and not isinstance(step_done, bool):
+                raise Invalid("step_done 必须是布尔值。")
+            if raw_phase is None:
+                phase = "started" if (t["status"] == "queued" and not step and not note and not done_steps) else "step"
+            elif raw_phase in {"started", "step", "blocked", "done"}:
+                phase = raw_phase
+            else:
+                raise Invalid("phase 仅支持 started / step / blocked / done。")
+            if raw_phase is None and not any([step, note, new_steps, done_steps]):
+                raise Invalid("请至少提供 phase、step、note 或 steps 之一。")
+            if t["status"] == "blocked" and phase != "blocked":
+                raise Invalid("该板块有未解决议题，请先协商。")
+            if t["status"] == "queued" and phase != "blocked":
+                t["status"] = "running"
+            if new_steps is not None:
+                prev_done = {item["label"]: bool(item.get("done")) for item in (t.get("steps") or [])}
+                if new_steps:
+                    t["steps"] = [{"label": label, "done": prev_done.get(label, False)} for label in new_steps]
+                else:
+                    t.pop("steps", None)
+            if t.get("steps"):
+                done_set = set(done_steps or [])
+                if step_done is True and step:
+                    done_set.add(step)
+                if done_set:
+                    for item in t["steps"]:
+                        if item["label"] in done_set:
+                            item["done"] = True
+            ts = now()
+            entry = {"phase": phase, "step": step, "note": note, "updated": ts, "actor": actor}
+            history = list((t.get("progress") or {}).get("history") or [])
+            history.append(entry)
+            t["progress"] = {**entry, "history": history[-10:]}
+            phase_labels = {"started": "开工", "step": "进展", "blocked": "受阻", "done": "准备提审"}
+            parts = [f"{phase_labels[phase]}：{t['title']}"]
+            if step:
+                parts.append(step)
+            if note:
+                parts.append(note[:160])
+            detail.update(text=" · ".join(parts), task_id=t["id"], phase=phase, step=step, note=note, recipients=[])
+            result = {
+                "task_id": t["id"],
+                "status": t["status"],
+                "progress": entry,
+                "steps": t.get("steps", []),
+            }
         elif action == "report":
             t = get(p["tasks"], a.get("task_id"), "工作板块")
             if t.get("parallel_execution") and not native_worker:
@@ -642,14 +891,13 @@ class Store:
                     raise Invalid("关联板块已回收，请先恢复。")
                 if t["status"] == "done":
                     raise Invalid("已验收板块不能被阻塞，请新增后续板块。")
-            issue_members = a.get("members", list(p["assignments"].values()))
-            if not isinstance(issue_members, list):
+            requested_members = a.get("members", list(p["assignments"].values()))
+            if not isinstance(requested_members, list):
                 raise Invalid("议题成员无效。")
-            for member_id in issue_members:
+            for member_id in requested_members:
                 get(state["agents"], member_id, "议题成员")
-            if actor != "user":
-                issue_members.append(actor)
-            issue_members = list(dict.fromkeys(issue_members + [p["assignments"]["planner"]]))
+            issue_members = list(dict.fromkeys(requested_members + [p["assignments"]["planner"]]
+                                               + ([actor] if actor != "user" else [])))
             options = a.get("options", [])
             if not isinstance(options, list) or len(options) > 4:
                 raise Invalid("选项最多 4 项。")
@@ -657,15 +905,356 @@ class Store:
             if len(clean_options) == 1:
                 raise Invalid("请提供至少两个选项，或只创建讨论。")
             body = text(a.get("body"), "问题说明", 10000)
+            valid_agents = {ag["id"] for ag in state["agents"]}
             issue = {"id": uid("issue"), "title": text(a.get("title"), "议题名称", 150), "creator": actor, "members": issue_members, "task_ids": list(dict.fromkeys(task_ids)), "status": "open", "options": clean_options, "choice": None, "decision_note": "", "messages": [{"id": uid("message"), "actor": actor, "body": body, "created": now(), "attachments": []}], "created": now()}
+            if a.get("agenda") is not None:
+                agenda = dorder.clean_agenda(a.get("agenda"), valid_agents, actor, Invalid)
+                if agenda:
+                    issue["agenda"] = agenda
+            if a.get("order") is not None:
+                order_cfg = dorder.clean_order(a.get("order"), valid_agents, None, Invalid)
+                if order_cfg:
+                    issue["order"] = order_cfg
+            recipients = []
+            wake_recipients = None
+            standby_set = set(p.get("standby_members") or [])
+            if actor == "user":
+                addressed, _ = self._mentions(state, body, issue_members, a.get("mentions"))
+                if issue.get("order", {}).get("mode") == "roundtable":
+                    recipients, wake_recipients, _, rt_meta = dorder.advance_roundtable(
+                        p, issue["order"], actor, addressed, issue_members, issue.get("agenda"), issue["messages"][0]["id"], Invalid, standby=standby_set
+                    )
+                    if rt_meta:
+                        detail["roundtable"] = rt_meta
+                else:
+                    if addressed is None:
+                        recipients = [m for m in dict.fromkeys(requested_members) if m not in standby_set]
+                    else:
+                        recipients = addressed
+                        override = [m for m in recipients if m in standby_set]
+                        if override:
+                            detail["standby_override"] = override
+                if wake_recipients is not None and addressed is not None:
+                    override = [m for m in wake_recipients if m in standby_set]
+                    if override:
+                        detail["standby_override"] = override
+                issue["messages"][0]["audience"] = self._audience(recipients, False)
             p["issues"].append(issue)
             for t in p["tasks"]:
                 if t["id"] in task_ids:
                     if t["status"] != "blocked":
                         t["before_block"] = t["status"]
                     t["status"] = "blocked"
-            detail.update(text=f"发起议题：{issue['title']}", issue_id=issue["id"], recipients=issue_members)
+            detail.update(text=f"发起议题：{issue['title']}", issue_id=issue["id"], recipients=recipients)
+            if wake_recipients is not None:
+                detail["wake_recipients"] = wake_recipients
             result = issue
+        elif action == "thread_agenda_set":
+            valid_agents = {ag["id"] for ag in state["agents"]}
+            issue_id = a.get("issue_id")
+            agenda = dorder.clean_agenda(a.get("agenda"), valid_agents, actor, Invalid)
+            if issue_id:
+                issue = get(p["issues"], issue_id, "议题")
+                if agenda:
+                    issue["agenda"] = agenda
+                else:
+                    issue.pop("agenda", None)
+                detail.update(text=f"更新议题议程：{agenda['goal']}" if agenda else "已清空议题议程", issue_id=issue_id, recipients=[])
+            else:
+                if agenda:
+                    p["chat_agenda"] = agenda
+                else:
+                    p.pop("chat_agenda", None)
+                detail.update(text=f"更新群聊议程：{agenda['goal']}" if agenda else "已清空群聊议程", thread="project", recipients=[])
+            result = {"agenda": agenda}
+        elif action == "thread_order_set":
+            valid_agents = {ag["id"] for ag in state["agents"]}
+            issue_id = a.get("issue_id")
+            if issue_id:
+                issue = get(p["issues"], issue_id, "议题")
+                order_cfg = dorder.clean_order(a.get("order"), valid_agents, issue.get("order"), Invalid)
+                if order_cfg:
+                    issue["order"] = order_cfg
+                else:
+                    issue.pop("order", None)
+                mode_name = "圆桌轮流" if order_cfg and order_cfg["mode"] == "roundtable" else "并行广播"
+                detail.update(text=f"议题讨论模式设为：{mode_name}", issue_id=issue_id, recipients=[])
+            else:
+                order_cfg = dorder.clean_order(a.get("order"), valid_agents, p.get("chat_order"), Invalid)
+                if order_cfg:
+                    p["chat_order"] = order_cfg
+                else:
+                    p.pop("chat_order", None)
+                mode_name = "圆桌轮流" if order_cfg and order_cfg["mode"] == "roundtable" else "并行广播"
+                detail.update(text=f"项目群聊模式设为：{mode_name}", thread="project", recipients=[])
+            result = {"order": order_cfg}
+        elif action == "standby_set":
+            agent_id = a.get("agent_id")
+            member_obj = get(state["agents"], agent_id, "成员")
+            standby_flag = a.get("standby")
+            if not isinstance(standby_flag, bool):
+                raise Invalid("休眠状态必须是布尔值。")
+            current_standby = list(dict.fromkeys(p.get("standby_members") or []))
+            if standby_flag:
+                if agent_id not in current_standby:
+                    current_standby.append(agent_id)
+            else:
+                current_standby = [m for m in current_standby if m != agent_id]
+            p["standby_members"] = current_standby
+            detail.update(
+                text=f"{member_obj['name']} 已设为休眠待命（省 Token，仅用户点名时唤醒）" if standby_flag else f"{member_obj['name']} 已恢复常规参与",
+                agent_id=agent_id, standby=standby_flag, recipients=[],
+            )
+            result = {"standby_members": current_standby}
+        elif action == "converge_request":
+            if p.get("closed"):
+                raise Invalid("任务已结束，不能再请求起草收敛小结。")
+            if p.get("paused"):
+                raise Invalid("任务处于暂停状态，请先恢复派发。")
+            agent_id = a.get("agent_id")
+            member_obj = get(state["agents"], agent_id, "成员")
+            issue_id = a.get("issue_id")
+            issue = get(p["issues"], issue_id, "议题") if issue_id else None
+            if issue is not None:
+                if issue.get("archived") or issue["status"] != "open":
+                    raise Invalid("只能对未解决的议题请求起草收敛小结。")
+                if agent_id not in issue["members"]:
+                    raise Invalid("请先将该成员加入此议题，或选择议题内成员。")
+            elif agent_id not in members:
+                raise Invalid("请选择当前项目内的成员。")
+            req_id = text(a.get("request_id") or uid("convreq"), "请求编号", 120)
+            req_note = ""
+            if a.get("note") is not None:
+                if not isinstance(a.get("note"), str) or len(a.get("note").strip()) > 600:
+                    raise Invalid("补充要求不能超过 600 字。")
+                req_note = a.get("note").strip()
+            draft_record = {
+                "request_id": req_id,
+                "actor": agent_id,
+                "requested_by": actor,
+                "requested": now(),
+                "status": "requested",
+                "note": req_note,
+                "title": "",
+                "summary": "",
+                "options": [],
+                "submitted": None,
+                "error": "",
+            }
+            if p.get("demo"):
+                # Demo projects never wake real models; provide a clearly labeled
+                # simulated draft so the user can try the full review/edit/run UI.
+                base_title = (issue["title"] if issue is not None else (p.get("chat_agenda") or {}).get("goal") or p["title"])[:120]
+                note_part = f"\n按你的补充要求「{req_note}」已做重点归纳。" if req_note else ""
+                draft_record.update(
+                    status="ready",
+                    demo_simulated=True,
+                    title=base_title,
+                    summary=f"【演示模拟草稿 · 未调用真实模型】{member_obj['name']} 已根据当前讨论整理小结：各方对核心目标已基本对齐，主要分歧在改动范围与保守兜底策略。{note_part}\n你可以直接修改这段文字和下方 A/B 方案，再发布或立即采纳运行。",
+                    options=[
+                        {"id": uid("option"), "title": "方案 A：最小改动先上线", "detail": "先解决核心痛点并补充单测，风险低、见效快。"},
+                        {"id": uid("option"), "title": "方案 B：一次性完整重构", "detail": "结构更彻底，但涉及改动面较大，需额外回归验证。"},
+                    ],
+                    submitted=now(),
+                )
+            if issue is not None:
+                issue["converge_draft"] = draft_record
+            else:
+                p["chat_converge_draft"] = draft_record
+            standby_set = set(p.get("standby_members") or [])
+            detail.update(
+                text=f"请 {member_obj['name']} 起草讨论收敛小结与方案选项（请求号 {req_id}）",
+                request_id=req_id,
+                agent_id=agent_id,
+                recipients=[] if p.get("demo") else [agent_id],
+                wake_recipients=[] if p.get("demo") else [agent_id],
+                **({"note": req_note} if req_note else {}),
+                **({"issue_id": issue["id"]} if issue is not None else {"thread": "project"}),
+                **({"standby_override": [agent_id]} if (not p.get("demo") and agent_id in standby_set) else {}),
+            )
+            result = draft_record
+        elif action == "converge":
+            if p.get("closed"):
+                raise Invalid("任务已结束，不能再提交收敛小结。")
+            issue_id = a.get("issue_id")
+            issue = get(p["issues"], issue_id, "议题") if issue_id else None
+            if issue is not None:
+                if issue.get("archived"):
+                    raise Invalid("议题已回收，请先恢复。")
+                if issue["status"] != "open":
+                    raise Invalid("议题已解决，无需再收敛。")
+                thread_members = list(issue["members"])
+                order_cfg = issue.get("order")
+                existing_draft = issue.get("converge_draft")
+            else:
+                thread_members = list(members)
+                order_cfg = p.get("chat_order")
+                existing_draft = p.get("chat_converge_draft")
+
+            # Draft submission path: member requested by user submits a draft for user review/editing.
+            req_id = a.get("request_id")
+            if req_id:
+                if not existing_draft or existing_draft.get("request_id") != req_id:
+                    raise Invalid("找不到对应的收敛起草请求，或该草稿已处理。")
+                if actor != "user" and actor != existing_draft.get("actor"):
+                    raise Invalid("只有被用户指定起草的成员可提交此草稿。")
+                if a.get("status") == "failed":
+                    err_msg = text(a.get("error") or "起草失败", "失败原因", 1000)
+                    existing_draft.update(status="failed", error=err_msg, submitted=now())
+                    detail.update(
+                        text=f"收敛草稿起草失败：{err_msg[:120]}",
+                        request_id=req_id, recipients=[],
+                        **({"issue_id": issue["id"]} if issue is not None else {"thread": "project"}),
+                    )
+                    result = existing_draft
+                else:
+                    summary_text = text(a.get("summary"), "讨论小结", 4000)
+                    raw_opts = a.get("options")
+                    if not isinstance(raw_opts, list) or not 2 <= len(raw_opts) <= 4:
+                        raise Invalid("请提供 2-4 个供用户审改的方案选项。")
+                    clean_opts = [
+                        {"id": uid("option"), "title": text(o.get("title"), "方案名称", 150), "detail": text(o.get("detail"), "方案影响", 2000)}
+                        for o in raw_opts if isinstance(o, dict)
+                    ]
+                    if len(clean_opts) != len(raw_opts):
+                        raise Invalid("每个选项必须包含 title 与 detail。")
+                    draft_title = (a.get("title") or "").strip()[:150]
+                    existing_draft.update(
+                        status="ready", title=draft_title, summary=summary_text,
+                        options=clean_opts, submitted=now(), error="",
+                    )
+                    notice = {
+                        "id": uid("message"), "actor": actor,
+                        "body": f"【收敛草稿已就绪】{summary_text[:240]}{'…' if len(summary_text) > 240 else ''}\n请点群聊顶部「审改并运行」修改或采纳。",
+                        "created": now(), "attachments": [], "convergence": True, "mentions_user": True,
+                        "audience": self._audience([], True),
+                    }
+                    if issue is not None:
+                        issue["messages"].append(notice)
+                        self._note_user_mention(project=p, message=notice, issue_id=issue["id"])
+                    else:
+                        p["chat"].append(notice)
+                        self._note_user_mention(project=p, message=notice)
+                    detail.update(
+                        text=f"收敛草稿已提交，待用户审改运行",
+                        request_id=req_id, recipients=[],
+                        **({"issue_id": issue["id"]} if issue is not None else {"thread": "project"}),
+                    )
+                    result = existing_draft
+            else:
+                mod = dorder.resolve_moderator(p, order_cfg, thread_members)
+                if actor != "user" and actor != mod:
+                    raise Invalid("只有当前主持人（默认方案监督）或用户可提交讨论小结与选项。")
+                summary_text = text(a.get("summary"), "讨论小结", 4000)
+                raw_opts = a.get("options")
+                if not isinstance(raw_opts, list) or not 2 <= len(raw_opts) <= 4:
+                    raise Invalid("请提供 2-4 个供用户选择的方案选项。")
+                clean_opts = [
+                    {"id": uid("option"), "title": text(o.get("title"), "方案名称", 150), "detail": text(o.get("detail"), "方案影响", 2000)}
+                    for o in raw_opts if isinstance(o, dict)
+                ]
+                if len(clean_opts) != len(raw_opts):
+                    raise Invalid("每个选项必须包含 title 与 detail。")
+                conv_record = {
+                    "summary": summary_text,
+                    "actor": actor,
+                    "created": now(),
+                    "round": int((order_cfg or {}).get("round") or 1),
+                }
+                auto_idx = a.get("resolve_option_index")
+                will_auto_resolve = (
+                    actor == "user"
+                    and isinstance(auto_idx, int)
+                    and not isinstance(auto_idx, bool)
+                    and 0 <= auto_idx < len(clean_opts)
+                )
+                from_project_chat = issue is None
+                if issue is None:
+                    agenda_goal = (p.get("chat_agenda") or {}).get("goal")
+                    conv_title = text(a.get("title") or agenda_goal or "讨论收敛方案", "收敛标题", 150)
+                    task_ids = [tid for tid in (a.get("task_ids") or []) if isinstance(tid, str)]
+                    for tid in task_ids:
+                        t = get(p["tasks"], tid, "关联板块")
+                        if t.get("archived") or t["status"] == "done":
+                            raise Invalid("关联板块已回收或已验收，不能阻塞。")
+                    issue_members = list(dict.fromkeys(thread_members))
+                    issue = {
+                        "id": uid("issue"), "title": conv_title, "creator": actor,
+                        "members": issue_members, "task_ids": list(dict.fromkeys(task_ids)),
+                        "status": "open", "options": clean_opts, "choice": None, "decision_note": "",
+                        "convergence": conv_record,
+                        "messages": [{
+                            "id": uid("message"), "actor": actor,
+                            "body": f"【讨论小结】{summary_text}", "created": now(),
+                            "attachments": [], "convergence": True, "mentions_user": not will_auto_resolve,
+                            "audience": self._audience([], not will_auto_resolve),
+                        }],
+                        "created": now(),
+                    }
+                    p["issues"].append(issue)
+                    p.pop("chat_converge_draft", None)
+                    for t in p["tasks"]:
+                        if t["id"] in issue["task_ids"] and t["status"] != "blocked":
+                            t["before_block"] = t["status"]
+                            t["status"] = "blocked"
+                    notice_body = (
+                        f"【讨论小结 · 已采纳】{summary_text}\n已采用「{clean_opts[auto_idx]['title']}」，请各成员按此推进。"
+                        if will_auto_resolve
+                        else f"【讨论小结】{summary_text}\n已整理为「{conv_title}」的 {len(clean_opts)} 个选项，进入右栏「需要我决定」。"
+                    )
+                    notice = {
+                        "id": uid("message"), "actor": actor,
+                        "body": notice_body, "created": now(),
+                        "attachments": [], "convergence": True, "mentions_user": not will_auto_resolve,
+                        "audience": self._audience([], not will_auto_resolve),
+                    }
+                    p["chat"].append(notice)
+                    if not will_auto_resolve:
+                        self._note_user_mention(project=p, message=notice)
+                        self._note_user_mention(project=p, message=issue["messages"][0], issue_id=issue["id"])
+                    if isinstance(p.get("chat_order"), dict):
+                        p["chat_order"].update(queue=[], current_speaker=None, awaiting_moderator=False)
+                else:
+                    issue["options"] = clean_opts
+                    issue["convergence"] = conv_record
+                    issue.pop("converge_draft", None)
+                    msg = {
+                        "id": uid("message"), "actor": actor,
+                        "body": f"【讨论小结】{summary_text}", "created": now(),
+                        "attachments": [], "convergence": True, "mentions_user": not will_auto_resolve,
+                        "audience": self._audience([], not will_auto_resolve),
+                    }
+                    issue["messages"].append(msg)
+                    if not will_auto_resolve:
+                        self._note_user_mention(project=p, message=msg, issue_id=issue["id"])
+                    if isinstance(issue.get("order"), dict):
+                        issue["order"].update(queue=[], current_speaker=None, awaiting_moderator=False)
+
+                if will_auto_resolve:
+                    chosen_opt = clean_opts[auto_idx]
+                    self._apply(
+                        db, state, "resolve",
+                        {
+                            "project_id": p["id"],
+                            "issue_id": issue["id"],
+                            "choice": chosen_opt["id"],
+                            "note": summary_text,
+                            "merge_to_chat": False if from_project_chat else bool(a.get("merge_to_chat")),
+                            "archive_after": True if from_project_chat else bool(a.get("archive_after")),
+                        },
+                        actor="user",
+                    )
+                    detail.update(
+                        text=f"审改小结并直接采纳「{chosen_opt['title']}」：{issue['title']}",
+                        issue_id=issue["id"], recipients=[],
+                    )
+                    result = {"issue_id": issue["id"], "title": issue["title"], "options": clean_opts, "convergence": conv_record, "resolved_choice": chosen_opt["id"], "archived": bool(issue.get("archived"))}
+                else:
+                    detail.update(
+                        text=f"提交讨论小结与 {len(clean_opts)} 个方案：{issue['title']}",
+                        issue_id=issue["id"], recipients=[],
+                    )
+                    result = {"issue_id": issue["id"], "title": issue["title"], "options": clean_opts, "convergence": conv_record}
         elif action == "message":
             issue = get(p["issues"], a.get("issue_id"), "议题")
             if issue.get("archived"):
@@ -676,25 +1265,72 @@ class Store:
             attachments = a.get("attachments", [])
             if not isinstance(attachments, list) or len(attachments) > 5:
                 raise Invalid("一条消息最多 5 个附件。")
-            clean = self._attachments(attachments)
-            message = {"id": uid("message"), "actor": actor, "body": body, "created": now(), "attachments": clean}
-            issue["messages"].append(message)
+            clean = self._attachments(attachments, p["id"])
+            stance = dorder.parse_stance(body, a.get("stance"), Invalid)
+            reply_to = a.get("reply_to")
+            if reply_to is not None and reply_to != "":
+                if not isinstance(reply_to, str) or not any(m["id"] == reply_to for m in issue["messages"]):
+                    raise Invalid("引用的消息不存在于当前议题中。")
+            else:
+                reply_to = None
             addressed, unknown = self._mentions(
                 state, body, [m for m in issue["members"] if m != actor], a.get("mentions"))
-            # The user is a real addressee, not a word inside the text: a report
-            # meant for them must be countable, resettable and findable later.
             wants_user = self._addresses_user(state, body, a.get("mentions"))
+            order_cfg = issue.get("order")
+            message = {"id": uid("message"), "actor": actor, "body": body, "created": now(), "attachments": clean}
+            if stance:
+                message["stance"] = stance
+            if reply_to:
+                message["reply_to"] = reply_to
+            standby_set = set(p.get("standby_members") or [])
+            if isinstance(order_cfg, dict) and order_cfg.get("mode") == "roundtable":
+                audience, wake_list, extra_user, rt_meta = dorder.advance_roundtable(
+                    p, order_cfg, actor, addressed, issue["members"], issue.get("agenda"), message["id"], Invalid, standby=standby_set
+                )
+                if extra_user:
+                    wants_user = True
+                if actor == "user" and addressed is not None:
+                    override = [m for m in wake_list if m in standby_set]
+                    if override:
+                        detail["standby_override"] = override
+                else:
+                    blocked_sb = [m for m in wake_list if m in standby_set]
+                    wake_list = [m for m in wake_list if m not in standby_set]
+                    if blocked_sb:
+                        detail["standby_blocked"] = blocked_sb
+                detail["wake_recipients"] = wake_list
+                if rt_meta:
+                    detail["roundtable"] = rt_meta
+            else:
+                audience = (addressed if addressed is not None
+                            else [m for m in issue["members"] if m != actor])
+                if actor == "user":
+                    if addressed is not None:
+                        override = [m for m in audience if m in standby_set]
+                        if override:
+                            detail["standby_override"] = override
+                    else:
+                        audience = [m for m in audience if m not in standby_set]
+                else:
+                    allowed = issue_dispatch_members(issue)
+                    wake_list = [member for member in audience if member in allowed and member not in standby_set]
+                    blocked_sb = [member for member in audience if member in standby_set]
+                    if blocked_sb:
+                        detail["standby_blocked"] = blocked_sb
+                    detail["wake_recipients"] = wake_list
+            issue["messages"].append(message)
             if wants_user:
                 message["mentions_user"] = True
                 self._note_user_mention(project=p, message=message, issue_id=issue["id"])
-            audience = (addressed if addressed is not None
-                        else [m for m in issue["members"] if m != actor])
-            # Persist who this was really sent to, computed here rather than
-            # guessed later from the current member list: the panel shows it on the
-            # message, and history must not be reinterpreted as roles change.
+            if actor == "user":
+                issue.pop("wake_invites", None)
             message["audience"] = self._audience(audience, wants_user)
             detail.update(text=body[:300], issue_id=issue["id"], message_id=message["id"],
                           audience=message["audience"], recipients=audience)
+            if stance:
+                detail["stance"] = stance
+            if reply_to:
+                detail["reply_to"] = reply_to
             if addressed is not None:
                 detail["mentions"] = addressed
             if wants_user:
@@ -713,24 +1349,78 @@ class Store:
             attachments = a.get("attachments", [])
             if not isinstance(attachments, list) or len(attachments) > 5:
                 raise Invalid("一条消息最多 5 个附件。")
-            clean = self._attachments(attachments)
-            if actor != "user":
+            clean = self._attachments(attachments, p["id"])
+            stance = dorder.parse_stance(body, a.get("stance"), Invalid)
+            reply_to = a.get("reply_to")
+            if reply_to is not None and reply_to != "":
+                if not isinstance(reply_to, str) or not any(m["id"] == reply_to for m in p["chat"]):
+                    raise Invalid("引用的消息不存在于项目群聊中。")
+            else:
+                reply_to = None
+            order_cfg = p.get("chat_order")
+            is_roundtable = isinstance(order_cfg, dict) and order_cfg.get("mode") == "roundtable"
+            if actor != "user" and not is_roundtable:
                 latest_user = max((n for n, m in enumerate(p["chat"]) if m["actor"] == "user"), default=-1)
                 if len(p["chat"]) - latest_user - 1 >= 4:
                     raise Invalid("等待用户回复后再继续发言，避免成员之间无限互发。")
-            message = {"id": uid("message"), "actor": actor, "body": body, "created": now(), "attachments": clean}
-            p["chat"].append(message)
             addressed, unknown = self._mentions(
                 state, body, [m for m in sorted(members) if m != actor], a.get("mentions"))
             wants_user = self._addresses_user(state, body, a.get("mentions"))
+            message = {"id": uid("message"), "actor": actor, "body": body, "created": now(), "attachments": clean}
+            if stance:
+                message["stance"] = stance
+            if reply_to:
+                message["reply_to"] = reply_to
+            standby_set = set(p.get("standby_members") or [])
+            if is_roundtable:
+                ordered_members = [m for m in dict.fromkeys([
+                    *(p.get("assignments") or {}).values(),
+                    *(p.get("discussion_members") or []),
+                    *sorted(members),
+                ]) if m in members]
+                audience, wake_list, extra_user, rt_meta = dorder.advance_roundtable(
+                    p, order_cfg, actor, addressed, ordered_members, p.get("chat_agenda"), message["id"], Invalid, standby=standby_set
+                )
+                if extra_user:
+                    wants_user = True
+                if actor == "user" and addressed is not None:
+                    override = [m for m in wake_list if m in standby_set]
+                    if override:
+                        detail["standby_override"] = override
+                else:
+                    blocked_sb = [m for m in wake_list if m in standby_set]
+                    wake_list = [m for m in wake_list if m not in standby_set]
+                    if blocked_sb:
+                        detail["standby_blocked"] = blocked_sb
+                detail["wake_recipients"] = wake_list
+                if rt_meta:
+                    detail["roundtable"] = rt_meta
+            else:
+                audience = (addressed if addressed is not None
+                            else [m for m in sorted(members) if m != actor])
+                if actor == "user":
+                    if addressed is not None:
+                        override = [m for m in audience if m in standby_set]
+                        if override:
+                            detail["standby_override"] = override
+                    else:
+                        audience = [m for m in audience if m not in standby_set]
+                else:
+                    blocked_sb = [m for m in audience if m in standby_set]
+                    if blocked_sb:
+                        detail["standby_blocked"] = blocked_sb
+                    detail["wake_recipients"] = [m for m in audience if m not in standby_set]
+            p["chat"].append(message)
             if wants_user:
                 message["mentions_user"] = True
                 self._note_user_mention(project=p, message=message)
-            audience = (addressed if addressed is not None
-                        else [m for m in sorted(members) if m != actor])
             message["audience"] = self._audience(audience, wants_user)
             detail.update(text=body[:300], message_id=message["id"], thread="project",
                           audience=message["audience"], recipients=audience)
+            if stance:
+                detail["stance"] = stance
+            if reply_to:
+                detail["reply_to"] = reply_to
             if addressed is not None:
                 detail["mentions"] = addressed
             if wants_user:
@@ -745,6 +1435,9 @@ class Store:
             member = get(state["agents"], a.get("agent_id"), "成员")
             if member["id"] not in issue["members"]:
                 issue["members"].append(member["id"])
+            allowed = issue.setdefault("wake_invites", [])
+            if member["id"] not in allowed:
+                allowed.append(member["id"])
             detail.update(text=f"邀请 {member['name']} 加入议题", recipients=[member["id"]], issue_id=issue["id"])
         elif action == "remove_member":
             issue = get(p["issues"], a.get("issue_id"), "议题")
@@ -772,18 +1465,70 @@ class Store:
                 raise Invalid("议题已回收，请先恢复。")
             if issue["status"] != "open":
                 raise Invalid("此议题已经处理，请刷新。")
-            if issue["options"]:
+            had_options = bool(issue["options"])
+            if had_options:
                 option = get(issue["options"], a.get("choice"), "选项")
                 issue["choice"] = option["id"]
                 note = f"采用：{option['title']}"
             else:
                 note = "用户确认议题已解决"
             issue.update(status="resolved", decision_note=a.get("note", "").strip()[:6000], resolved=now())
+            issue.pop("converge_draft", None)
             issue["messages"].append({"id": uid("message"), "actor": "user", "body": note + ("\n" + issue["decision_note"] if issue["decision_note"] else ""), "created": now(), "attachments": [], "decision": True})
             for t in p["tasks"]:
                 if t["id"] in issue["task_ids"] and t["status"] == "blocked" and not any(other["status"] == "open" and not other.get("archived") and t["id"] in other["task_ids"] for other in p["issues"]):
                     t["status"] = t.pop("before_block", "queued" if t["dispatched"] else "todo")
-            detail.update(text=note, issue_id=issue["id"], recipients=issue["members"])
+            merge_to_chat = a.get("merge_to_chat") is True
+            archive_after = a.get("archive_after") is True
+            if merge_to_chat:
+                summary_line = f"【议题归档】已解决「{issue['title']}」：{note}"
+                if issue["decision_note"]:
+                    summary_line += f"\n结论：{issue['decision_note'][:500]}"
+                summary_line += f"\n（原议题 {len(issue['messages'])} 条记录已收起，可在记录回收区恢复回看）"
+                p["chat"].append({
+                    "id": uid("message"), "actor": "user", "body": summary_line,
+                    "created": now(), "attachments": [], "decision": True,
+                    "archived_issue_id": issue["id"], "audience": self._audience([], False),
+                })
+                issue["merged_to_chat"] = True
+            if archive_after:
+                issue["archived"] = True
+                issue["archived_at"] = now()
+            standby_set = set(p.get("standby_members") or [])
+            # Closing a finished discussion/bug-fix with archive_after and no pending options
+            # should not wake everyone up again; an option choice still notifies active members.
+            if archive_after and not had_options:
+                wake_list = []
+            else:
+                wake_list = [m for m in issue["members"] if m not in standby_set]
+            detail.update(
+                text=note + ("（已并入主群并收起）" if archive_after else ""),
+                issue_id=issue["id"], recipients=issue["members"], wake_recipients=wake_list,
+                merged_to_chat=merge_to_chat, archived=archive_after,
+            )
+            result = issue
+        elif action == "issue_merge_archive":
+            issue = get(p["issues"], a.get("issue_id"), "议题")
+            if issue.get("archived"):
+                raise Invalid("议题已在回收区。")
+            if issue["status"] != "resolved":
+                raise Invalid("只能把已解决的议题并入主群并收起。")
+            if not issue.get("merged_to_chat"):
+                choice_title = next((o["title"] for o in issue.get("options", []) if o["id"] == issue.get("choice")), "")
+                conclusion = f"采用：{choice_title}" if choice_title else "已解决"
+                summary_line = f"【议题归档】「{issue['title']}」：{conclusion}"
+                if issue.get("decision_note"):
+                    summary_line += f"\n结论：{issue['decision_note'][:500]}"
+                summary_line += f"\n（原议题 {len(issue['messages'])} 条记录已收起，可在记录回收区恢复回看）"
+                p["chat"].append({
+                    "id": uid("message"), "actor": "user", "body": summary_line,
+                    "created": now(), "attachments": [], "decision": True,
+                    "archived_issue_id": issue["id"], "audience": self._audience([], False),
+                })
+                issue["merged_to_chat"] = True
+            issue["archived"] = True
+            issue["archived_at"] = now()
+            detail.update(text=f"已将「{issue['title']}」并入主群并收起", issue_id=issue["id"], recipients=[])
             result = issue
         elif action == "report_request":
             # A follow-up report is asked for by hand, so it must work while the
@@ -1203,7 +1948,7 @@ class Store:
             return True
         return False
 
-    def _attachments(self, attachments):
+    def _attachments(self, attachments, project_id):
         clean = []
         for attachment in attachments:
             attachment_id = attachment.get("id", "") if isinstance(attachment, dict) else ""
@@ -1213,7 +1958,10 @@ class Store:
             manifest = self.path.parent / "uploads" / f"{attachment_id}.json"
             if not manifest.is_file():
                 raise Invalid("附件不存在，请重新上传。")
-            clean.append(json.loads(manifest.read_text(encoding="utf-8")))
+            meta = json.loads(manifest.read_text(encoding="utf-8"))
+            if meta.get("project") not in {None, project_id}:
+                raise Invalid("附件属于其他项目，请在当前项目重新上传。")
+            clean.append(meta)
         return clean
 
     @staticmethod
@@ -1230,6 +1978,72 @@ class Store:
         if not path.is_dir():
             raise Invalid("工作区文件夹不存在，请选择已有目录，或勾选创建新文件夹。")
         return str(path)
+
+    @staticmethod
+    def _models(state, members, selections):
+        if not isinstance(selections, dict):
+            raise Invalid("模型设置无效。")
+        available = {a["id"]: a["app"] for a in state["agents"] if a["id"] in members}
+        result = {}
+        for member_id, selection in selections.items():
+            if member_id not in available or not isinstance(selection, dict):
+                raise Invalid("模型必须对应当前成员。")
+            model, provider = selection.get("model"), selection.get("provider", "")
+            effort = selection.get("reasoningEffort")
+            if (not isinstance(model, str) or not 0 < len(model.strip()) <= 300
+                    or not isinstance(provider, str) or len(provider) > 300
+                    or (available[member_id] == "dsh" and not provider)):
+                raise Invalid("请选择成员原应用提供的模型。")
+            result[member_id] = {"model": model.strip(), "provider": provider}
+            if effort:
+                if not isinstance(effort, str) or len(effort) > 60 or available[member_id] == "antigravity":
+                    raise Invalid("思考深度取值无效。")
+                result[member_id]["reasoningEffort"] = effort
+        return result
+
+    def _confirm_discussion(self, db, state, project, args, actor):
+        assignments = args.get("assignments")
+        self._assignments(state, assignments)
+        title = text(args.get("title"), "项目名称", 100)
+        plan = text(args.get("goal"), "确认方案与交付标准", 6000)
+        task_title = text(args.get("task_title"), "首个工作板块", 150)
+        models = self._models(state, assignments.values(), args.get("models", {}))
+        pid = project["id"]
+        has_runtime = db.execute("SELECT 1 FROM sqlite_master WHERE name='native_bindings'").fetchone()
+        if has_runtime:
+            from .runtime import Runtime
+            bindings = db.execute("SELECT agent,session FROM native_bindings WHERE project=?", (pid,)).fetchall()
+            if (db.execute("SELECT 1 FROM native_jobs WHERE project=? AND status IN ('leased','uncertain')", (pid,)).fetchone()
+                    or any(Runtime._session_status(db, agent, session) == "running" for agent, session in bindings)
+                    or db.execute("SELECT 1 FROM native_jobs WHERE project=? AND status='delivered' AND event IS NOT NULL AND updated>?",
+                                  (pid, time.time() - 3)).fetchone()):
+                raise Invalid("讨论仍有原生执行在途，请等待结果后再确认。")
+        workspace = self._workspace(args.get("workspace"), args.get("create_workspace") is True)
+        if has_runtime:
+            # Confirmation is the cutoff between discussing and executing.
+            # Preserve the transcript while preventing replay of old wakes.
+            last = db.execute("SELECT COALESCE(MAX(seq),0) FROM events WHERE project=?", (pid,)).fetchone()[0]
+            for member_id in set(project["discussion_members"]) | set(assignments.values()):
+                db.execute("INSERT INTO native_cursors VALUES(?,?,?) ON CONFLICT(project,agent) DO UPDATE SET seq=excluded.seq",
+                           (pid, member_id, last))
+            db.execute("DELETE FROM native_deferred WHERE project=?", (pid,))
+            db.execute("UPDATE native_jobs SET status='cancelled' WHERE project=? AND status='queued'", (pid,))
+            for member_id, session in bindings:
+                old_workspace = project.get("discussion_workspaces", {}).get(member_id, project["workspace"])
+                if Path(workspace) == Path(old_workspace):
+                    continue
+                db.execute("DELETE FROM native_bindings WHERE project=? AND agent=?", (pid, member_id))
+                db.execute("UPDATE native_binding_meta SET generation=generation+1 WHERE project=? AND agent=?", (pid, member_id))
+                db.execute("UPDATE native_resources SET status='unbound',detail=? WHERE project=? AND agent=? AND session=? AND status='active'",
+                           ("立项后使用新的工作区；讨论会话保留", pid, member_id, session))
+        project.pop("discussion_workspaces", None)
+        project.update(title=title, goal=plan, assignments=assignments, models=models,
+                       workspace=workspace, discussion=False, paused=False)
+        self._event(db, pid, "discussion_confirm", actor, {"text": "用户确认方案并正式立项"})
+        self._apply(db, state, "task_create", {"project_id": pid, "title": task_title,
+                                              "owner": assignments["executor"], "acceptance": plan[:3000]}, actor)
+        self._apply(db, state, "dispatch", {"project_id": pid}, actor)
+        return project
 
     @staticmethod
     def _assignments(state, assignments):

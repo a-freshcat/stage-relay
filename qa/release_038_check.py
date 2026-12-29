@@ -8,28 +8,16 @@ before execution. The file must survive.
 import base64
 import json
 import os
-import subprocess
 import time
 import http.client
 from pathlib import Path
 
+from qa_temp import packaged_panel
+
 root = Path(__file__).resolve().parent.parent
 exe = root / "release/StageRelay-0.3.10-codex-dsh/Stage Relay/Stage Relay.exe"
-data = root / "qa/release-0310-data"
-data.mkdir(exist_ok=True)
-workspace = data / "workspace"
-workspace.mkdir(exist_ok=True)
 port = 4355
 title = f"0.3.8返修检查-{int(time.time())}"
-
-startup = subprocess.STARTUPINFO()
-startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-startup.wShowWindow = 0
-process = subprocess.Popen(
-    [str(exe), "--port", str(port), "--data-dir", str(data), "--app-home", str(data / "fake-home")],
-    startupinfo=startup, creationflags=subprocess.CREATE_NO_WINDOW,
-)
-
 
 def request(method, path, value=None, headers=None):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -42,7 +30,9 @@ def request(method, path, value=None, headers=None):
     return result
 
 
-try:
+with packaged_panel(exe, port) as (data, check_health):
+    workspace = data / "workspace"
+    workspace.mkdir()
     until = time.monotonic() + 30
     while True:
         try:
@@ -53,6 +43,7 @@ try:
             if time.monotonic() > until:
                 raise
             time.sleep(0.25)
+    check_health(health)
     assert health["version"] == "0.3.10-codex-dsh", health
 
     _, _, headers = request("GET", "/")
@@ -116,10 +107,3 @@ try:
         "restored": len(restored["restored"]),
         "restore_failed": len(restored.get("failed", [])),
     }, ensure_ascii=False))
-finally:
-    process.terminate()
-    try:
-        process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait(timeout=3)

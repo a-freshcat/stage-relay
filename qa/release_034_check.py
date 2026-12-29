@@ -7,28 +7,16 @@ Nothing outside qa/ is written and no real data directory is opened.
 
 import http.client
 import json
-import subprocess
 import sys
 import time
 from pathlib import Path
 
+from qa_temp import packaged_panel
+
 root = Path(__file__).resolve().parent.parent
 exe = (root / "release/StageRelay-0.3.4-codex-dsh-20261108-231209/Stage Relay/Stage Relay.exe").resolve()
 assert exe.is_relative_to((root / "release").resolve()) and exe.is_file(), exe
-data = root / "qa/release-034-data"
-data.mkdir(exist_ok=True)
-workspace = data / "workspace"
-workspace.mkdir(exist_ok=True)
 port = 4346
-
-startup = subprocess.STARTUPINFO()
-startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-startup.wShowWindow = 0
-process = subprocess.Popen(
-    [str(exe), "--port", str(port), "--data-dir", str(data), "--app-home", str(data / "fake-home")],
-    startupinfo=startup, creationflags=subprocess.CREATE_NO_WINDOW,
-)
-
 
 def request(method, path, value=None, headers=None):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -41,7 +29,9 @@ def request(method, path, value=None, headers=None):
     return result
 
 
-try:
+with packaged_panel(exe, port) as (data, check_health):
+    workspace = data / "workspace"
+    workspace.mkdir()
     until = time.monotonic() + 25
     while True:
         try:
@@ -52,6 +42,7 @@ try:
             if time.monotonic() > until:
                 raise
             time.sleep(0.25)
+    check_health(health)
     assert health["version"] == "0.3.4-codex-dsh", health
 
     _, _, headers = request("GET", "/")
@@ -127,10 +118,3 @@ try:
         "preview_items": len(preview["items"]),
         "preview_retained": len(preview["retained"]),
     }, ensure_ascii=False))
-finally:
-    process.terminate()
-    try:
-        process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait(timeout=3)

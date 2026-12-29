@@ -1,0 +1,1 @@
+{"sr-desktop-model-proof": {"PreInvocation": [{"type": "command", "command": "node ./pre-invocation.cjs"}], "PreToolUse": [{"type": "command", "command": "node ./return-hook.cjs"}], "Stop": [{"type": "command", "command": "node ./return-hook.cjs"}]}}
